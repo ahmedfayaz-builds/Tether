@@ -1,0 +1,8 @@
+/target/
+**/*.rs.bk
+*.pdb
+.pg_out.txt
+pg_help.txt
+
+/binaries/
+/.unslop-anything/

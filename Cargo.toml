@@ -1,0 +1,55 @@
+[package]
+name = "tether"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room PuTTY/MobaXterm-style terminal workspace, SSH suite, and key tools"
+license = "MIT"
+
+[[bin]]
+name = "tether"
+path = "src/main.rs"
+
+[lib]
+name = "tether"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "process", "signal"] }
+russh = { version = "0.54.2", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh-sftp = "2.1.0"
+ssh-key = { version = "0.6.7", features = ["ed25519", "rsa", "ecdsa", "dsa", "p256", "p384", "p521", "encryption", "rand_core"] }
+encoding = { package = "ssh-encoding", version = "0.2", features = ["alloc"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+p521 = { version = "0.13.3", default-features = false, features = ["ecdsa"] }
+dsa = { version = "0.6", default-features = false }
+rand = "0.8"
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+signature = "2"
+hex = "0.4"
+base64 = "0.22"
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc"] }
+aes-gcm = "0.10"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc", "block-padding"] }
+cipher = { version = "0.4", features = ["block-padding", "alloc"] }
+dirs = "5"
+regex = "1"
+rpassword = "7"
+serialport = "4"
+interprocess = { version = "2.4.11", features = ["tokio"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "3f9d33d8065f28a6d164a2b33dad06fbbf497d77" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
