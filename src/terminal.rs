@@ -97,6 +97,14 @@ pub struct Terminal {
     main_lines: Option<Vec<Line>>,
     main_cursor: Option<(usize, usize)>,
     pub alt_screen: bool,
+    /// DECCKM (`CSI ? 1 h`): arrow keys send `ESC O A` instead of `ESC [ A`.
+    pub app_cursor_keys: bool,
+    /// Bracketed paste (`CSI ? 2004 h`): pasted text is wrapped so the shell
+    /// doesn't run it line by line.
+    pub bracketed_paste: bool,
+    /// Replies the remote program asked for (cursor position, device
+    /// attributes). The session sends these back and clears the list.
+    pub responses: Vec<u8>,
     state: ParseState,
     csi_params: String,
     /// Set when a CSI sequence is longer than `MAX_CSI_PARAMS`; it is then dropped.
@@ -133,6 +141,9 @@ impl Terminal {
             main_lines: None,
             main_cursor: None,
             alt_screen: false,
+            app_cursor_keys: false,
+            bracketed_paste: false,
+            responses: Vec::new(),
             state: ParseState::Ground,
             csi_params: String::new(),
             csi_overflow: false,
@@ -583,8 +594,10 @@ impl Terminal {
                 if private == Some('?') {
                     for g in &groups {
                         match g[0] {
+                            1 => self.app_cursor_keys = set,
                             25 => self.cursor_visible = set,
                             7 => self.autowrap = set,
+                            2004 => self.bracketed_paste = set,
                             47 | 1047 | 1049 => {
                                 if set {
                                     self.enter_alt_screen(g[0] == 1049);
@@ -597,7 +610,24 @@ impl Terminal {
                     }
                 }
             }
-            'n' => {}
+            'n' => match Self::p1(&groups, 0, 0) {
+                // Device status: "OK".
+                5 => self.responses.extend_from_slice(b"\x1b[0n"),
+                // Cursor position report, 1-based.
+                6 => {
+                    let report = format!(
+                        "\x1b[{};{}R",
+                        self.cursor_y + 1,
+                        self.cursor_x.min(self.cols.saturating_sub(1)) + 1
+                    );
+                    self.responses.extend_from_slice(report.as_bytes());
+                }
+                _ => {}
+            },
+            // Primary device attributes: a VT220-class terminal.
+            'c' if Self::p1(&groups, 0, 0) == 0 => {
+                self.responses.extend_from_slice(b"\x1b[?62;22c");
+            }
             _ => {}
         }
     }
@@ -967,6 +997,21 @@ mod tests {
         t.feed(b"abcde\r\nfghij");
         let lines = t.visible_lines(0, 2);
         assert_eq!(extract_selection(&lines, (1, 0), (2, 1)), "bcde\nfgh");
+    }
+
+    #[test]
+    fn modes_and_queries_for_interactive_programs() {
+        let mut t = Terminal::new(80, 24);
+        t.feed(b"\x1b[?1h\x1b[?2004h");
+        assert!(t.app_cursor_keys && t.bracketed_paste);
+        t.feed(b"\x1b[?1l\x1b[?2004l");
+        assert!(!t.app_cursor_keys && !t.bracketed_paste);
+        t.feed(b"\x1b[5;10H\x1b[6n\x1b[5n\x1b[c");
+        assert_eq!(t.responses, b"\x1b[5;10R\x1b[0n\x1b[?62;22c".to_vec());
+        // Secondary DA is not answered as primary.
+        t.responses.clear();
+        t.feed(b"\x1b[>c");
+        assert!(t.responses.is_empty());
     }
 
     #[test]

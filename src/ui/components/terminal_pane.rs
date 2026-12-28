@@ -213,12 +213,22 @@ fn terminal_view<'a>(app: &'a App, p: &'a Palette, terminal: &'a TerminalPane) -
                 .w_full(),
         );
     }
+    let pane_id = terminal.pane_id;
     col()
-        .key("terminal-viewport")
+        .key(format!("terminal-viewport-{pane_id}"))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::stick_bottom())
+        // Click the terminal and type: every key goes to the session.
+        .focusable(true)
+        .cursor(Cursor::Text)
+        .label("Terminal")
+        .on_press(move |s: &mut App| s.select_pane_by_id(pane_id))
+        .on_key(move |s: &mut App, ev, tx| s.terminal_key(pane_id, ev, tx))
+        .on_layout(move |s: &mut App, rect: [f32; 4]| {
+            s.terminal_viewport_resized(pane_id, rect[2], rect[3])
+        })
         .child(body)
 }
 
@@ -411,7 +421,7 @@ fn quick_bar<'a>(app: &'a App, p: &'a Palette, terminal: &'a TerminalPane, broad
                             if broadcast {
                                 "Broadcast command to all sessions"
                             } else {
-                                "Type a command and press Enter"
+                                "Click the terminal to type, or send a whole line here"
                             },
                             p.muted,
                         )

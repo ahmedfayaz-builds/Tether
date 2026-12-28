@@ -7,6 +7,7 @@ pub mod http;
 pub mod integrations;
 pub mod known_hosts;
 pub mod ppk;
+pub mod rawterm;
 pub mod share;
 pub mod ssh;
 pub mod telnet;

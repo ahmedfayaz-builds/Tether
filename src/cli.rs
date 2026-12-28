@@ -810,49 +810,23 @@ async fn cmd_ssh(args: SshArgs) -> Result<i32> {
                 let _ = std::io::stdout().write_all(&d);
                 let _ = std::io::stdout().flush();
             }
+            // `\r\n` so status lines start at the left margin in raw mode too.
             WorkerEvent::Error(e) | WorkerEvent::Status(e) => {
-                let _ = writeln!(std::io::stderr(), "{e}");
+                let _ = write!(std::io::stderr(), "{e}\r\n");
             }
             WorkerEvent::Title(t) if !t.is_empty() => {
-                let _ = writeln!(std::io::stderr(), "[title] {t}");
+                let _ = write!(std::io::stderr(), "[title] {t}\r\n");
             }
             _ => {}
         });
         let (cmd_tx, cmd_rx) = unbounded_channel::<SessionCommand>();
-        let stdin_tx = cmd_tx.clone();
-        tokio::spawn(async move {
-            let mut stdin = tokio::io::stdin();
-            let mut buf = [0u8; 4096];
-            loop {
-                match stdin.read(&mut buf).await {
-                    Ok(0) => {
-                        let _ = stdin_tx.send(SessionCommand::Eof);
-                        break;
-                    }
-                    Ok(n) => {
-                        if stdin_tx
-                            .send(SessionCommand::Input(buf[..n].to_vec()))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        let cols = profile.cols.max(1);
-        let rows = profile.rows.max(1);
+        let raw = crate::rawterm::enable();
+        spawn_console_input(cmd_tx.clone(), raw.is_some());
+        let (cols, rows) = console_size(&args, &profile, raw.is_some(), cmd_tx.clone());
+        let (sink, exit_code) = remember_exit_code(sink);
         let run = ssh::run_pty_shared(&args.conn.share_name, &profile, sink, cmd_rx, cols, rows);
-        tokio::pin!(run);
-        tokio::select! {
-            r = &mut run => r?,
-            _ = tokio::signal::ctrl_c() => {
-                let _ = cmd_tx.send(SessionCommand::Close);
-                let _ = run.await;
-            }
-        }
-        return Ok(0);
+        finish_session(run, cmd_tx, raw).await?;
+        return Ok(exit_code.load(std::sync::atomic::Ordering::SeqCst));
     }
     let log_file = open_log_file(&args.conn.sshlog)?;
     let raw_file = open_log_file(&args.conn.sshrawlog)?;
@@ -918,11 +892,12 @@ async fn cmd_ssh(args: SshArgs) -> Result<i32> {
                 let _ = std::io::stdout().write_all(&d);
                 let _ = std::io::stdout().flush();
             }
+            // `\r\n` so status lines start at the left margin in raw mode too.
             WorkerEvent::Error(e) | WorkerEvent::Status(e) => {
-                let _ = writeln!(std::io::stderr(), "{e}");
+                let _ = write!(std::io::stderr(), "{e}\r\n");
             }
             WorkerEvent::Title(t) if !t.is_empty() => {
-                let _ = writeln!(std::io::stderr(), "[title] {t}");
+                let _ = write!(std::io::stderr(), "[title] {t}\r\n");
             }
             _ => {}
         }),
@@ -930,10 +905,38 @@ async fn cmd_ssh(args: SshArgs) -> Result<i32> {
         raw_file,
     );
     let (cmd_tx, cmd_rx) = unbounded_channel::<SessionCommand>();
-    let stdin_tx = cmd_tx.clone();
+    // On a real console, go raw so every key (Ctrl-C, Tab, arrows) reaches the
+    // server, and size the remote terminal to the window. `~.` disconnects.
+    let raw = crate::rawterm::enable();
+    spawn_console_input(cmd_tx.clone(), raw.is_some());
+    let (cols, rows) = console_size(&args, &profile, raw.is_some(), cmd_tx.clone());
+    let (sink, exit_code) = remember_exit_code(sink);
+    let run = ssh::run_session(&profile, &opts, sink, cmd_rx, cols, rows);
+    finish_session(run, cmd_tx, raw).await?;
+    // Like plink, exit with the remote shell's exit status.
+    Ok(exit_code.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Wrap a sink so the remote exit status, when the server sends one, is kept.
+fn remember_exit_code(sink: EventSink) -> (EventSink, Arc<std::sync::atomic::AtomicI32>) {
+    let code = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let seen = code.clone();
+    let wrapped: EventSink = Arc::new(move |ev| {
+        if let WorkerEvent::Closed(Some(c)) = &ev {
+            seen.store(*c as i32, std::sync::atomic::Ordering::SeqCst);
+        }
+        sink(ev);
+    });
+    (wrapped, code)
+}
+
+/// Read the local console and forward it to the session. On a raw console
+/// (`interactive`), `~.` at the start of a line closes the session.
+fn spawn_console_input(stdin_tx: tokio::sync::mpsc::UnboundedSender<SessionCommand>, interactive: bool) {
     tokio::spawn(async move {
         let mut stdin = tokio::io::stdin();
         let mut buf = [0u8; 4096];
+        let mut escape = crate::rawterm::EscapeWatch::new();
         loop {
             match stdin.read(&mut buf).await {
                 Ok(0) => {
@@ -941,10 +944,16 @@ async fn cmd_ssh(args: SshArgs) -> Result<i32> {
                     break;
                 }
                 Ok(n) => {
-                    if stdin_tx
-                        .send(SessionCommand::Input(buf[..n].to_vec()))
-                        .is_err()
-                    {
+                    let (data, quit) = if interactive {
+                        escape.filter(&buf[..n])
+                    } else {
+                        (buf[..n].to_vec(), false)
+                    };
+                    if !data.is_empty() && stdin_tx.send(SessionCommand::Input(data)).is_err() {
+                        break;
+                    }
+                    if quit {
+                        let _ = stdin_tx.send(SessionCommand::Close);
                         break;
                     }
                 }
@@ -952,10 +961,54 @@ async fn cmd_ssh(args: SshArgs) -> Result<i32> {
             }
         }
     });
-    let cols = profile.cols.max(1);
-    let rows = profile.rows.max(1);
-    let run = ssh::run_session(&profile, &opts, sink, cmd_rx, cols, rows);
+}
+
+/// The remote terminal size: the console window's when it is interactive and
+/// no `--cols`/`--rows` were given. Window resizes are then followed, as
+/// SIGWINCH does for OpenSSH.
+fn console_size(
+    args: &SshArgs,
+    profile: &SessionProfile,
+    interactive: bool,
+    resize_tx: tokio::sync::mpsc::UnboundedSender<SessionCommand>,
+) -> (u16, u16) {
+    let follow = interactive && args.cols.is_none() && args.rows.is_none();
+    let size = match crate::rawterm::size() {
+        Some(size) if follow => size,
+        _ => (profile.cols.max(1), profile.rows.max(1)),
+    };
+    if follow {
+        tokio::spawn(async move {
+            let mut last = size;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if let Some(now) = crate::rawterm::size() {
+                    if now != last {
+                        last = now;
+                        if resize_tx.send(SessionCommand::Resize(now.0, now.1)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    size
+}
+
+/// Drive an interactive session to its end. On a raw console Ctrl-C is a
+/// key for the server; otherwise it closes the session.
+async fn finish_session(
+    run: impl std::future::Future<Output = Result<()>>,
+    cmd_tx: tokio::sync::mpsc::UnboundedSender<SessionCommand>,
+    raw: Option<crate::rawterm::RawGuard>,
+) -> Result<()> {
     tokio::pin!(run);
+    if raw.is_some() {
+        let result = run.await;
+        drop(raw);
+        return result;
+    }
     tokio::select! {
         r = &mut run => r?,
         _ = tokio::signal::ctrl_c() => {
@@ -963,7 +1016,7 @@ async fn cmd_ssh(args: SshArgs) -> Result<i32> {
             let _ = run.await;
         }
     }
-    Ok(0)
+    Ok(())
 }
 
 async fn cmd_share_nc(spec: &str, name: &str) -> Result<i32> {
@@ -1834,7 +1887,7 @@ pub fn run() -> Result<i32> {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(async move {
+            let result = rt.block_on(async move {
                 match other {
                     Command::Ssh(a) => cmd_ssh(a).await,
                     Command::Share(a) => cmd_share(a).await,
@@ -1847,7 +1900,11 @@ pub fn run() -> Result<i32> {
                     Command::Diag(a) => cmd_diag(a).await,
                     _ => unreachable!(),
                 }
-            })
+            });
+            // A console read can still be blocked waiting for a key; don't wait for
+            // it, or `tether ssh` would hang after the remote shell exits.
+            rt.shutdown_timeout(std::time::Duration::from_millis(200));
+            result
         }
     }
 }

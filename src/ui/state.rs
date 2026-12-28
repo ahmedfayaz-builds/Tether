@@ -587,6 +587,8 @@ pub struct TerminalPane {
     pub rows: u16,
     pub font_size: u16,
     pub pane_id: u64,
+    /// The line being typed into a local shell, which has no line editing of its own.
+    pub local_line: String,
 }
 
 /// Remote shells (SSH, Telnet, serial consoles) echo what they receive, so
@@ -640,6 +642,7 @@ impl TerminalPane {
             rows: rows as u16,
             font_size: font_size.clamp(10, 24),
             pane_id: 0,
+            local_line: String::new(),
         }
     }
 
@@ -2412,6 +2415,151 @@ impl App {
         }
     }
 
+    fn pane_by_id_mut(&mut self, pane_id: u64) -> Option<&mut TerminalPane> {
+        self.tabs.iter_mut().find_map(|tab| tab.pane_mut(pane_id))
+    }
+
+    /// Send raw bytes to the session behind a pane. False when nothing is live.
+    pub fn send_to_pane(&mut self, pane_id: u64, bytes: Vec<u8>) -> bool {
+        let Some(live_id) = self.pane_by_id_mut(pane_id).and_then(|p| p.live_id) else {
+            return false;
+        };
+        self.live
+            .get(&live_id)
+            .is_some_and(|live| live.cmd_tx.send(SessionCommand::Input(bytes)).is_ok())
+    }
+
+    /// A key pressed while a terminal pane has focus: encode it and send it to
+    /// the session, so Ctrl-C, Tab, arrows and full-screen programs work.
+    pub fn terminal_key(&mut self, pane_id: u64, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let now = Instant::now();
+        self.vault_auto_lock_due(now);
+        self.last_activity = now;
+        let Some(pane) = self.pane_by_id_mut(pane_id) else {
+            return false;
+        };
+        if pane.live_id.is_none() {
+            return false;
+        }
+        let app_cursor = pane.vt.app_cursor_keys;
+        match crate::ui::term_input::encode_key(ev, app_cursor, tx.key_platform()) {
+            crate::ui::term_input::TermKey::Send(bytes) => {
+                if pane.protocol != Protocol::Local {
+                    return self.send_to_pane(pane_id, bytes);
+                }
+                // A local shell runs on plain pipes with no line editing or
+                // echo, so edit the line here and send it on Enter.
+                let mut line_done = None;
+                for ch in String::from_utf8_lossy(&bytes).chars() {
+                    match ch {
+                        '\r' => {
+                            pane.vt.feed(b"\r\n");
+                            line_done = Some(std::mem::take(&mut pane.local_line));
+                        }
+                        '\x7f' | '\x08' => {
+                            if pane.local_line.pop().is_some() {
+                                pane.vt.feed(b"\x08 \x08");
+                            }
+                        }
+                        c if !c.is_control() => {
+                            pane.local_line.push(c);
+                            let mut buf = [0u8; 4];
+                            pane.vt.feed(c.encode_utf8(&mut buf).as_bytes());
+                        }
+                        _ => {}
+                    }
+                }
+                match line_done {
+                    Some(line) => {
+                        let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+                        self.send_to_pane(pane_id, format!("{line}{newline}").into_bytes())
+                    }
+                    None => true,
+                }
+            }
+            crate::ui::term_input::TermKey::Paste => {
+                tx.read_clipboard(move |s: &mut App, content: &rune::ClipboardContent, _tx| {
+                    s.paste_into_pane(pane_id, content.text());
+                });
+                true
+            }
+            crate::ui::term_input::TermKey::Pass => false,
+        }
+    }
+
+    pub fn paste_into_pane(&mut self, pane_id: u64, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(pane) = self.pane_by_id_mut(pane_id) else {
+            return;
+        };
+        if pane.protocol == Protocol::Local {
+            // Feed it through the same line editing as typing.
+            let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+            let mut lines = Vec::new();
+            for ch in text.replace("\r\n", "\n").chars() {
+                if ch == '\n' {
+                    pane.vt.feed(b"\r\n");
+                    lines.push(format!("{}{newline}", std::mem::take(&mut pane.local_line)));
+                } else if !ch.is_control() {
+                    pane.local_line.push(ch);
+                    let mut buf = [0u8; 4];
+                    pane.vt.feed(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+            for line in lines {
+                self.send_to_pane(pane_id, line.into_bytes());
+            }
+            return;
+        }
+        let bytes = crate::ui::term_input::paste_bytes(text, pane.vt.bracketed_paste);
+        self.send_to_pane(pane_id, bytes);
+    }
+
+    /// The pane's viewport was laid out at `w`×`h` points: fit the terminal
+    /// grid to it and tell the server, as resizing a PuTTY window does.
+    pub fn terminal_viewport_resized(&mut self, pane_id: u64, w: f32, h: f32) {
+        let Some(pane) = self.pane_by_id_mut(pane_id) else {
+            return;
+        };
+        let (cols, rows) =
+            crate::ui::term_input::grid_for_viewport(w, h, f32::from(pane.font_size.max(10)));
+        if (cols, rows) == (pane.cols, pane.rows) {
+            return;
+        }
+        pane.cols = cols;
+        pane.rows = rows;
+        pane.vt.resize(usize::from(cols), usize::from(rows));
+        if let Some(live_id) = pane.live_id {
+            if let Some(live) = self.live.get(&live_id) {
+                let _ = live.cmd_tx.send(SessionCommand::Resize(cols, rows));
+            }
+        }
+    }
+
+    /// Wire a pane to a fake session for tests; returns what the app sends it.
+    #[cfg(test)]
+    pub(crate) fn attach_test_session(
+        &mut self,
+        pane_id: u64,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<SessionCommand> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let live_id = 9_100 + pane_id;
+        self.live.insert(live_id, LiveSession { cmd_tx: tx });
+        if let Some(pane) = self.pane_by_id_mut(pane_id) {
+            pane.live_id = Some(live_id);
+        }
+        rx
+    }
+
+    /// Make the pane with this id the active one in whichever tab holds it.
+    pub fn select_pane_by_id(&mut self, pane_id: u64) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.pane(pane_id).is_some()) {
+            self.select_pane(index, pane_id);
+        }
+    }
+
     pub fn select_pane(&mut self, tab_index: usize, pane: u64) {
         if let Some(tab) = self.tabs.get_mut(tab_index) {
             if tab.pane(pane).is_some() {
@@ -3934,11 +4082,19 @@ impl App {
                     let mut title_update = None;
                     match event {
                         WorkerEvent::Data(data) => {
+                            let mut replies = Vec::new();
                             if let Some(pane) = self.tabs[index].pane_mut(pane_id) {
                                 pane.vt.feed(&data);
+                                replies = std::mem::take(&mut pane.vt.responses);
                                 pane.connected = true;
                                 pane.connecting = false;
                                 pane.status = "Connected".into();
+                            }
+                            // Answer cursor-position and device-attribute queries.
+                            if !replies.is_empty() {
+                                if let Some(live) = self.live.get(&live_id) {
+                                    let _ = live.cmd_tx.send(SessionCommand::Input(replies));
+                                }
                             }
                             if is_active {
                                 status_update = Some(Status::Connected);
@@ -4194,6 +4350,19 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if dialog_open && (ev.mods.cmd || matches!(ev.key, Key::Command(_))) {
         return false;
     }
+    // With nothing else focused, typing goes to the active terminal, the same as when
+    // the terminal itself has focus (Ctrl+Shift chords stay app shortcuts).
+    if !dialog_open && !s.palette_open && tx.focused().is_none() {
+        let pane_id = s
+            .active_tab()
+            .and_then(|tab| tab.active_pane_ref())
+            .map(|pane| pane.pane_id);
+        if let Some(pane_id) = pane_id {
+            if s.terminal_key(pane_id, ev, tx) {
+                return true;
+            }
+        }
+    }
     if ev.is_command('k') {
         if s.palette_open {
             s.palette_open = false;
@@ -4354,6 +4523,113 @@ mod tests {
             key_path: "~/.tether/keys/edge.ppk".into(),
             ..Default::default()
         }
+    }
+
+    /// A preview terminal wired to a fake live session; returns the pane id and
+    /// the receiving end of what the app sends to it.
+    fn live_terminal(
+        app: &mut App,
+        protocol: Protocol,
+    ) -> (u64, tokio::sync::mpsc::UnboundedReceiver<SessionCommand>) {
+        app.open_preview_terminal();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let live_id = 9_000;
+        app.live.insert(live_id, LiveSession { cmd_tx: tx });
+        let tab = app.tabs.last_mut().unwrap();
+        let pane = tab.panes.first_mut().unwrap();
+        pane.live_id = Some(live_id);
+        pane.protocol = protocol;
+        (pane.pane_id, rx)
+    }
+
+    fn inputs(rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionCommand>) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let SessionCommand::Input(bytes) = cmd {
+                out.push(bytes);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn keys_in_the_terminal_go_straight_to_the_session() {
+        let mut app = App::default();
+        let (pane_id, mut rx) = live_terminal(&mut app, Protocol::Ssh);
+        let mut tx = Tx::default();
+        let ctrl = rune::Mods { ctrl: true, cmd: true, ..rune::Mods::NONE };
+        let press = |key| KeyEvent { key, mods: rune::Mods::NONE };
+        assert!(app.terminal_key(pane_id, &press(Key::Text("q".into())), &mut tx));
+        assert!(app.terminal_key(pane_id, &press(Key::Tab), &mut tx));
+        assert!(app.terminal_key(pane_id, &KeyEvent { key: Key::Command('c'), mods: ctrl }, &mut tx));
+        assert_eq!(inputs(&mut rx), vec![b"q".to_vec(), b"\t".to_vec(), vec![3]]);
+        // vim switches the arrows to application mode.
+        app.pane_by_id_mut(pane_id).unwrap().vt.feed(b"\x1b[?1h");
+        assert!(app.terminal_key(pane_id, &press(Key::Up), &mut tx));
+        assert_eq!(inputs(&mut rx), vec![b"\x1bOA".to_vec()]);
+    }
+
+    #[test]
+    fn unfocused_typing_goes_to_the_active_terminal() {
+        let mut app = App::default();
+        let (_, mut rx) = live_terminal(&mut app, Protocol::Ssh);
+        let mut tx = Tx::default();
+        let ev = KeyEvent { key: Key::Text("x".into()), mods: rune::Mods::NONE };
+        assert!(on_key(&mut app, &ev, &mut tx));
+        assert_eq!(inputs(&mut rx), vec![b"x".to_vec()]);
+    }
+
+    #[test]
+    fn local_shell_keys_are_edited_and_sent_as_a_line() {
+        let mut app = App::default();
+        let (pane_id, mut rx) = live_terminal(&mut app, Protocol::Local);
+        let mut tx = Tx::default();
+        for key in [
+            Key::Text("l".into()),
+            Key::Text("x".into()),
+            Key::Backspace,
+            Key::Text("s".into()),
+        ] {
+            app.terminal_key(pane_id, &KeyEvent { key, mods: rune::Mods::NONE }, &mut tx);
+        }
+        assert!(inputs(&mut rx).is_empty(), "nothing is sent before Enter");
+        app.terminal_key(pane_id, &KeyEvent { key: Key::Enter, mods: rune::Mods::NONE }, &mut tx);
+        let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+        assert_eq!(inputs(&mut rx), vec![format!("ls{newline}").into_bytes()]);
+    }
+
+    #[test]
+    fn pane_resize_reaches_the_session() {
+        let mut app = App::default();
+        let (pane_id, mut rx) = live_terminal(&mut app, Protocol::Ssh);
+        app.terminal_viewport_resized(pane_id, 43.0 + 8.4 * 120.0, 31.0 + 19.5 * 40.0);
+        let pane = app.pane_by_id_mut(pane_id).unwrap();
+        assert_eq!((pane.cols, pane.rows), (120, 40));
+        assert_eq!((pane.vt.cols, pane.vt.rows), (120, 40));
+        assert!(matches!(rx.try_recv(), Ok(SessionCommand::Resize(120, 40))));
+        // The same size again sends nothing.
+        app.terminal_viewport_resized(pane_id, 43.0 + 8.4 * 120.0, 31.0 + 19.5 * 40.0);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn bracketed_paste_is_wrapped() {
+        let mut app = App::default();
+        let (pane_id, mut rx) = live_terminal(&mut app, Protocol::Ssh);
+        app.pane_by_id_mut(pane_id).unwrap().vt.feed(b"\x1b[?2004h");
+        app.paste_into_pane(pane_id, "echo a\necho b");
+        assert_eq!(inputs(&mut rx), vec![b"\x1b[200~echo a\recho b\x1b[201~".to_vec()]);
+    }
+
+    #[test]
+    fn terminal_queries_are_answered() {
+        let mut app = App::default();
+        let (_, mut rx) = live_terminal(&mut app, Protocol::Ssh);
+        app.event_tx
+            .send(AppEvent::Session(9_000, WorkerEvent::Data(b"\x1b[2J\x1b[3;7H\x1b[6n".to_vec())))
+            .unwrap();
+        app.drain_events();
+        assert_eq!(inputs(&mut rx), vec![b"\x1b[3;7R".to_vec()]);
     }
 
     #[test]
