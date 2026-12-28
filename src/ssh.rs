@@ -1696,6 +1696,7 @@ fn scp_mode_bits(meta: &std::fs::Metadata, dir: bool) -> u32 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let _ = dir;
         meta.permissions().mode() & 0o7777
     }
     #[cfg(not(unix))]

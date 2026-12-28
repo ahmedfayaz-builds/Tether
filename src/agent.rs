@@ -442,7 +442,6 @@ pub fn load_key_file(path: &Path, passphrase: Option<&str>) -> Result<PrivateKey
 #[cfg(test)]
 mod tests {
     use super::*;
-    use signature::Verifier as _;
 
     fn unique_socket() -> String {
         let nanos = std::time::SystemTime::now()

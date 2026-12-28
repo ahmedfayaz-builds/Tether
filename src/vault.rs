@@ -156,13 +156,10 @@ impl Vault {
         }
         let envelope = self.encrypt(passphrase)?;
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, envelope)?;
+        // Create the temp file owner-only before any ciphertext is written, then swap it in.
+        crate::ppk::write_private_file(&tmp, envelope.as_bytes(), true)
+            .with_context(|| format!("write vault {}", tmp.display()))?;
         std::fs::rename(&tmp, path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
         Ok(())
     }
 
@@ -189,5 +186,26 @@ mod tests {
         let loaded = Vault::decrypt(&enc, "master-pass").unwrap();
         assert_eq!(loaded.get("prod/login"), Some("s3cret"));
         assert!(Vault::decrypt(&enc, "wrong-pass").is_err());
+    }
+
+    #[test]
+    fn vault_save_load_is_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.json");
+        let mut v = Vault::new();
+        v.insert("prod/login", "s3cret");
+        v.save(&path, "master-pass").unwrap();
+        // Saving again replaces the file in place.
+        v.insert("prod/other", "two");
+        v.save(&path, "master-pass").unwrap();
+        let loaded = Vault::load(&path, "master-pass").unwrap();
+        assert_eq!(loaded.get("prod/other"), Some("two"));
+        assert!(!path.with_extension("json.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 }
