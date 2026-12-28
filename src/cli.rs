@@ -629,7 +629,7 @@ fn resolve_profile(
     conn: &ConnectionArgs,
 ) -> Result<(SessionProfile, ConfigStore)> {
     let store = config_store();
-    let cfg = store.load().unwrap_or_default();
+    let cfg = store.load()?;
     let mut profile = if let Some(name) = &conn.load {
         cfg.find_session(name)
             .cloned()
@@ -784,8 +784,9 @@ async fn cmd_ssh(args: SshArgs) -> Result<i32> {
         );
         return Ok(0);
     }
-    profile.agent_forward = args.agent_forward;
-    profile.x11_forward = args.x11;
+    // Flags can turn forwarding on; they must not switch off what a saved session enables.
+    profile.agent_forward |= args.agent_forward;
+    profile.x11_forward |= args.x11;
     if let Some(term) = &args.term {
         profile.terminal_type = term.clone();
     }
@@ -1431,6 +1432,15 @@ fn format_private_key(
     }
 }
 
+/// `--encrypt` with an empty passphrase would silently write an unencrypted private
+/// key, so refuse it for every private-key format.
+fn require_encrypt_passphrase(encrypt: bool, format: KeyFormat, pass: Option<&str>) -> Result<()> {
+    if encrypt && pass.unwrap_or("").is_empty() && !matches!(format, KeyFormat::Public) {
+        bail!("--encrypt requires a non-empty passphrase (use --passphrase-file or --passphrase-env)");
+    }
+    Ok(())
+}
+
 fn cmd_keygen(cmd: KeygenCmd) -> Result<i32> {
     match cmd.command {
         KeygenSub::Generate {
@@ -1451,12 +1461,7 @@ fn cmd_keygen(cmd: KeygenCmd) -> Result<i32> {
                 "New key passphrase: ",
                 encrypt,
             )?;
-            if encrypt
-                && pass.as_deref().unwrap_or("").is_empty()
-                && !matches!(format, KeyFormat::OpenSsh | KeyFormat::Public)
-            {
-                bail!("--encrypt requires a non-empty passphrase (use --passphrase-file or --passphrase-env)");
-            }
+            require_encrypt_passphrase(encrypt, format, pass.as_deref())?;
             let key = ppk::generate_key(&key_type, bits, &comment).map_err(|e| anyhow!(e))?;
             let text = format_private_key(
                 &key,
@@ -1544,6 +1549,7 @@ fn cmd_keygen(cmd: KeygenCmd) -> Result<i32> {
                 "New key passphrase: ",
                 encrypt,
             )?;
+            require_encrypt_passphrase(encrypt, format, pass.as_deref())?;
             let text = format_private_key(
                 &key,
                 format,
@@ -1677,7 +1683,8 @@ async fn cmd_diag(cmd: DiagCmd) -> Result<i32> {
 }
 
 fn merge_sessions(store: &ConfigStore, imported: Vec<SessionProfile>) -> Result<i32> {
-    let mut cfg = store.load().unwrap_or_default();
+    // Never replace a config we could not read: that would drop every saved session.
+    let mut cfg = store.load()?;
     let count = imported.len();
     for mut p in imported {
         if p.name.trim().is_empty() {
@@ -1712,7 +1719,7 @@ fn cmd_import(cmd: ImportCmd) -> Result<i32> {
 }
 
 fn cmd_export(cmd: ExportCmd) -> Result<i32> {
-    let cfg = config_store().load().unwrap_or_default();
+    let cfg = config_store().load()?;
     let (file, text) = match cmd.command {
         ExportSub::Openssh { file } => (file, export_openssh_config(&cfg.sessions)),
         ExportSub::Mobaxterm { file } => (file, export_mobaxterm_ini(&cfg.sessions)),
@@ -1782,5 +1789,38 @@ pub fn run() -> Result<i32> {
                 }
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_does_not_overwrite_an_unreadable_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore {
+            path: dir.path().join("sessions.toml"),
+        };
+        let broken = "[[sessions]]\nname = \"prod\"\nhost = \n";
+        std::fs::write(&store.path, broken).unwrap();
+        let imported = vec![SessionProfile {
+            name: "new".into(),
+            host: "192.0.2.40".into(),
+            ..Default::default()
+        }];
+        assert!(merge_sessions(&store, imported).is_err());
+        assert_eq!(std::fs::read_to_string(&store.path).unwrap(), broken);
+    }
+
+    #[test]
+    fn encrypt_needs_a_passphrase_for_every_private_format() {
+        for format in [KeyFormat::Ppk, KeyFormat::OpenSsh] {
+            assert!(require_encrypt_passphrase(true, format, None).is_err());
+            assert!(require_encrypt_passphrase(true, format, Some("")).is_err());
+            assert!(require_encrypt_passphrase(true, format, Some("long enough")).is_ok());
+            assert!(require_encrypt_passphrase(false, format, None).is_ok());
+        }
+        assert!(require_encrypt_passphrase(true, KeyFormat::Public, None).is_ok());
     }
 }

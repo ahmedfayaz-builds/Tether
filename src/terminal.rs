@@ -99,8 +99,17 @@ pub struct Terminal {
     pub alt_screen: bool,
     state: ParseState,
     csi_params: String,
+    /// Set when a CSI sequence is longer than `MAX_CSI_PARAMS`; it is then dropped.
+    csi_overflow: bool,
+    /// Text of the OSC sequence being read (kept apart from the window title).
+    osc_buf: String,
     utf8_pending: Vec<u8>,
 }
+
+/// Longest CSI parameter string kept; real sequences are far shorter.
+const MAX_CSI_PARAMS: usize = 256;
+/// Longest OSC payload kept; the rest is dropped (titles are capped at 256 chars).
+const MAX_OSC_LEN: usize = 4096;
 
 impl Terminal {
     pub fn new(cols: usize, rows: usize) -> Self {
@@ -126,6 +135,8 @@ impl Terminal {
             alt_screen: false,
             state: ParseState::Ground,
             csi_params: String::new(),
+            csi_overflow: false,
+            osc_buf: String::new(),
             utf8_pending: Vec::new(),
         }
     }
@@ -191,9 +202,13 @@ impl Terminal {
                 match ch {
                     '[' => {
                         self.csi_params.clear();
+                        self.csi_overflow = false;
                         self.state = ParseState::Csi;
                     }
-                    ']' => self.state = ParseState::Osc,
+                    ']' => {
+                        self.osc_buf.clear();
+                        self.state = ParseState::Osc;
+                    }
                     '(' | ')' | '*' | '+' | '#' | '%' => self.state = ParseState::Charset,
                     '7' => self.save_cursor(),
                     '8' => self.restore_cursor(),
@@ -213,7 +228,9 @@ impl Terminal {
                 if ('@'..='~').contains(&ch) {
                     let params = std::mem::take(&mut self.csi_params);
                     self.state = ParseState::Ground;
-                    self.execute_csi(&params, ch);
+                    if !std::mem::take(&mut self.csi_overflow) {
+                        self.execute_csi(&params, ch);
+                    }
                 } else if ch == '\x1b' {
                     self.state = ParseState::Escape;
                 } else if ch.is_ascii_digit()
@@ -222,7 +239,11 @@ impl Terminal {
                         ';' | ':' | '?' | '>' | '<' | '=' | '!' | '"' | '$' | '\'' | ' '
                     )
                 {
-                    self.csi_params.push(ch);
+                    if self.csi_params.len() < MAX_CSI_PARAMS {
+                        self.csi_params.push(ch);
+                    } else {
+                        self.csi_overflow = true;
+                    }
                 } else if ch == '\x08' {
                     self.csi_params.pop();
                 }
@@ -236,8 +257,8 @@ impl Terminal {
                 } else if ch == '\n' {
                     self.finish_osc();
                     self.state = ParseState::Ground;
-                } else if self.title.len() < 512 || ch == ';' {
-                    self.title.push(ch);
+                } else if self.osc_buf.len() < MAX_OSC_LEN {
+                    self.osc_buf.push(ch);
                 }
             }
             ParseState::OscEsc => {
@@ -252,15 +273,13 @@ impl Terminal {
     }
 
     fn finish_osc(&mut self) {
-        let raw = std::mem::take(&mut self.title);
-        if let Some((_, rest)) = raw.split_once(';') {
-            if raw.starts_with("0;") || raw.starts_with("2;") {
+        let raw = std::mem::take(&mut self.osc_buf);
+        // Only OSC 0 (icon + title) and OSC 2 (title) set the title; others such as
+        // OSC 8 hyperlinks or OSC 52 clipboard must leave it alone.
+        if let Some((code, rest)) = raw.split_once(';') {
+            if code == "0" || code == "2" {
                 self.title = rest.chars().take(256).collect();
-            } else {
-                self.title = raw;
             }
-        } else {
-            self.title = raw;
         }
     }
 
@@ -420,7 +439,17 @@ impl Terminal {
     }
 
     fn execute_csi(&mut self, params: &str, final_ch: char) {
+        // Intermediate bytes (e.g. `CSI SP q`, `CSI ! p`, `CSI ? $ p`) mark other
+        // commands; running them as the plain letter would misbehave, so skip them.
+        if params.contains(['$', '"', '\'', ' ', '!']) {
+            return;
+        }
         let (private, groups) = Self::parse_params(params);
+        // Private sequences other than DEC modes (e.g. `CSI > 4 ; 2 m` modifyOtherKeys,
+        // `CSI > 1 u` / `CSI < u` kitty keyboard) are not SGR, restore-cursor, etc.
+        if private.is_some() && !matches!(final_ch, 'h' | 'l') {
+            return;
+        }
         match final_ch {
             'A' => self.cursor_y = self.cursor_y.saturating_sub(Self::p1(&groups, 0, 1)),
             'B' => self.cursor_y = (self.cursor_y + Self::p1(&groups, 0, 1)).min(self.rows - 1),
@@ -666,6 +695,17 @@ impl Terminal {
         }
         if let Some(main) = self.main_lines.take() {
             self.lines = main;
+            // The window may have been resized while the alternate screen was shown.
+            for line in &mut self.lines {
+                line.cells.resize(self.cols, Cell::default());
+            }
+            while self.lines.len() > self.rows {
+                let line = self.lines.remove(0);
+                self.push_scrollback(line);
+            }
+            while self.lines.len() < self.rows {
+                self.lines.push(Line::blank(self.cols));
+            }
         }
         if let Some((x, y)) = self.main_cursor.take() {
             self.cursor_x = x.min(self.cols);
@@ -802,6 +842,73 @@ mod tests {
 
     fn text(t: &Terminal) -> String {
         t.screen_text()
+    }
+
+    #[test]
+    fn resize_while_in_alt_screen_does_not_panic() {
+        // vim opens the alternate screen, the window is enlarged, vim exits and the
+        // shell clears the screen and edits a line.
+        let mut t = Terminal::new(10, 2);
+        t.feed(b"prompt$ ");
+        t.feed(b"\x1b[?1049h");
+        t.resize(20, 5);
+        t.feed(b"\x1b[?1049l\x1b[2J\x1b[5;15H\x1b[P\x1b[@\x1b[L\x1b[M");
+        assert_eq!(t.lines.len(), 5);
+        assert!(t.lines.iter().all(|l| l.cells.len() == 20));
+        // Shrinking works the same way.
+        t.feed(b"\x1b[?1049h");
+        t.resize(6, 2);
+        t.feed(b"\x1b[?1049l\x1b[2J\x1b[2;6H\x1b[P\x1b[@");
+        assert_eq!(t.lines.len(), 2);
+        assert!(t.lines.iter().all(|l| l.cells.len() == 6));
+    }
+
+    #[test]
+    fn osc_title_replaces_and_ignores_other_osc() {
+        let mut t = Terminal::new(10, 2);
+        t.feed(b"\x1b]0;first\x07");
+        assert_eq!(t.title, "first");
+        t.feed(b"\x1b]2;second\x1b\\");
+        assert_eq!(t.title, "second");
+        // Hyperlinks and clipboard writes are not titles.
+        t.feed(b"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\");
+        t.feed(b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(t.title, "second");
+        assert_eq!(text(&t).lines().next().unwrap().trim_end(), "link");
+        // An endless OSC does not grow memory without bound.
+        let mut junk = b"\x1b]0;".to_vec();
+        junk.extend(std::iter::repeat_n(b';', 100_000));
+        t.feed(&junk);
+        assert!(t.osc_buf.len() <= MAX_OSC_LEN);
+    }
+
+    #[test]
+    fn huge_csi_sequence_is_dropped() {
+        let mut t = Terminal::new(10, 2);
+        let mut seq = b"\x1b[".to_vec();
+        seq.extend(std::iter::repeat_n(b'1', 100_000));
+        t.feed(&seq);
+        assert!(t.csi_params.len() <= MAX_CSI_PARAMS);
+        t.feed(b"mX");
+        assert_eq!(t.lines[0].cells[0].ch, 'X');
+        assert_eq!(t.lines[0].cells[0].style, Style::default());
+    }
+
+    #[test]
+    fn private_and_intermediate_csi_are_not_run_as_plain_commands() {
+        let mut t = Terminal::new(10, 3);
+        // modifyOtherKeys would otherwise turn on underline + dim.
+        t.feed(b"\x1b[>4;2mX");
+        assert_eq!(t.lines[0].cells[0].style, Style::default());
+        // Kitty keyboard push/pop would otherwise restore a saved cursor.
+        t.feed(b"\x1b[2;5H\x1b[>1u\x1b[<u");
+        assert_eq!((t.cursor_x, t.cursor_y), (4, 1));
+        // Cursor shape (`CSI 2 SP q`) and soft reset (`CSI ! p`) are ignored.
+        t.feed(b"\x1b[2 q\x1b[!pY");
+        assert_eq!(t.lines[1].cells[4].ch, 'Y');
+        // DEC private modes still work.
+        t.feed(b"\x1b[?25l");
+        assert!(!t.cursor_visible);
     }
 
     #[test]

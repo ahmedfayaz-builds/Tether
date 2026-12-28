@@ -178,10 +178,15 @@ fn keygen_form<'a>(_app: &'a App, p: &'a Palette, keygen: &'a KeygenState) -> El
                             .color(p.muted)
                             .wrap(),
                     )
-                    .child(
-                        secondary_small(p, "Copy fingerprint")
-                            .on_press(|s: &mut App| s.toast("Fingerprint copied", ToastTone::Info)),
-                    );
+                    .child({
+                        let fingerprint = preview.fingerprint.clone();
+                        secondary_small(p, "Copy fingerprint").on_press(
+                            move |s: &mut App, tx: &mut rune::Tx| {
+                                tx.copy(fingerprint.clone());
+                                s.toast("Fingerprint copied", ToastTone::Info);
+                            },
+                        )
+                    });
             }
             Err(err) => {
                 result = col()
@@ -342,8 +347,12 @@ fn agent_panel<'a>(app: &'a App, p: &'a Palette) -> El {
                                 .center()
                                 .radius(5.0)
                                 .hover_fill(p.card_hover)
-                                .on_press(|s: &mut App| {
-                                    s.toast("Fingerprint copied", ToastTone::Info)
+                                .on_press({
+                                    let fingerprint = key.fingerprint.clone();
+                                    move |s: &mut App, tx: &mut rune::Tx| {
+                                        tx.copy(fingerprint.clone());
+                                        s.toast("Fingerprint copied", ToastTone::Info);
+                                    }
                                 })
                                 .child(glyph(&icons::COPY, 12.0, p.muted)),
                         ),

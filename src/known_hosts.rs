@@ -28,6 +28,14 @@ pub enum HostKeyStatus {
         expected: Vec<String>,
         line: Option<usize>,
     },
+    /// No key of the offered type is recorded, but keys of other types are. Accepting
+    /// it silently would let an attacker who offers only an unpinned algorithm through.
+    OtherKeyTypes {
+        known: Vec<String>,
+        line: Option<usize>,
+    },
+    /// The offered key is listed under `@revoked`.
+    Revoked { line: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -51,7 +59,9 @@ impl KnownHosts {
     }
 
     pub fn host_field(host: &str, port: u16) -> String {
-        let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+        // OpenSSH lowercases host names before matching and hashing.
+        let lowered = host.trim().to_ascii_lowercase();
+        let h = lowered.trim_start_matches('[').trim_end_matches(']');
         if port == 22 {
             h.to_string()
         } else {
@@ -189,13 +199,27 @@ impl KnownHosts {
         key_type: &str,
         key_blob: &str,
     ) -> HostKeyStatus {
+        let entries = Self::parse(text);
+        for entry in &entries {
+            if entry.marker.as_deref() == Some("@revoked")
+                && entry.key_type == key_type
+                && entry.key_blob == key_blob
+                && Self::entry_matches_host(entry, host_field)
+            {
+                return HostKeyStatus::Revoked { line: entry.line };
+            }
+        }
         let mut expected = Vec::new();
         let mut expected_line = None;
-        for entry in Self::parse(text) {
+        let mut other_types = Vec::new();
+        let mut other_line = None;
+        for entry in entries {
             if entry.marker.is_some() || !Self::entry_matches_host(&entry, host_field) {
                 continue;
             }
             if entry.key_type != key_type {
+                other_types.push(format!("{} {}", entry.key_type, entry.key_blob));
+                other_line.get_or_insert(entry.line);
                 continue;
             }
             if entry.key_blob == key_blob {
@@ -207,7 +231,12 @@ impl KnownHosts {
             expected.push(format!("{} {}", entry.key_type, entry.key_blob));
             expected_line = Some(entry.line);
         }
-        if expected.is_empty() {
+        if expected.is_empty() && !other_types.is_empty() {
+            HostKeyStatus::OtherKeyTypes {
+                known: other_types,
+                line: other_line,
+            }
+        } else if expected.is_empty() {
             HostKeyStatus::Unknown
         } else {
             HostKeyStatus::Mismatch {
@@ -298,13 +327,7 @@ impl KnownHosts {
     pub fn check(&self, host: &str, port: u16, key_type: &str, key_blob: &str) -> HostKeyStatus {
         let text = std::fs::read_to_string(&self.path).unwrap_or_default();
         let field = Self::host_field(host, port);
-        let status = Self::check_text(&text, &field, key_type, key_blob);
-        if let HostKeyStatus::Mismatch { expected, line } = &status {
-            // A changed key for a host with a different algorithm is reported as
-            // mismatch by OpenSSH too; keep the expected list for the caller.
-            let _ = (expected, line);
-        }
-        status
+        Self::check_text(&text, &field, key_type, key_blob)
     }
 
     pub fn check_openssh_line(&self, host: &str, port: u16, openssh: &str) -> HostKeyStatus {
@@ -427,6 +450,51 @@ mod tests {
         assert!(matches!(
             KnownHosts::check_text(&text, host, "ssh-ed25519", BLOB),
             HostKeyStatus::Match { .. }
+        ));
+    }
+
+    #[test]
+    fn hashed_entries_match_mixed_case_host_names() {
+        let salt = b"0123456789abcdef";
+        let mut mac = <HmacSha1 as Mac>::new_from_slice(salt).unwrap();
+        mac.update(b"hashed.example");
+        let digest = mac.finalize().into_bytes();
+        let text = format!(
+            "|1|{}|{} ssh-ed25519 {BLOB}\n",
+            B64.encode(salt),
+            B64.encode(digest)
+        );
+        let field = KnownHosts::host_field("Hashed.EXAMPLE", 22);
+        assert!(matches!(
+            KnownHosts::check_text(&text, &field, "ssh-ed25519", BLOB),
+            HostKeyStatus::Match { .. }
+        ));
+    }
+
+    #[test]
+    fn unpinned_key_type_is_not_trusted_when_other_types_are_known() {
+        let text = format!("pinned.example ssh-ed25519 {BLOB}\n");
+        let status =
+            KnownHosts::check_text(&text, "pinned.example", "ecdsa-sha2-nistp256", "AAAAother");
+        assert!(matches!(status, HostKeyStatus::OtherKeyTypes { ref known, .. } if known.len() == 1));
+        // A host with nothing recorded is still simply unknown.
+        assert!(matches!(
+            KnownHosts::check_text(&text, "other.example", "ecdsa-sha2-nistp256", "AAAAother"),
+            HostKeyStatus::Unknown
+        ));
+    }
+
+    #[test]
+    fn revoked_keys_are_refused() {
+        let text = format!("@revoked * ssh-ed25519 {BLOB}\nrevoked.example ssh-ed25519 {BLOB}\n");
+        assert!(matches!(
+            KnownHosts::check_text(&text, "revoked.example", "ssh-ed25519", BLOB),
+            HostKeyStatus::Revoked { line: 1 }
+        ));
+        // Revoked even when no plain line lists it, so trust-on-first-use cannot re-pin it.
+        assert!(matches!(
+            KnownHosts::check_text(&text, "new.example", "ssh-ed25519", BLOB),
+            HostKeyStatus::Revoked { .. }
         ));
     }
 
