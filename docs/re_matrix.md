@@ -1,5 +1,7 @@
 # Reverse-Engineering & Feature Matrix
 
+> **Status columns here are out of date** (for example, agent forwarding, X11 forwarding, connection sharing, ProxyCommand and the SCP wire protocol are now implemented). See [`feature_parity.md`](feature_parity.md) for the current, code-checked table. This file is kept for its sources and method.
+
 Audit date: 2026-12-22. Scope: clean-room Tether implementation inspired by the PuTTY 0.85 suite and MobaXterm Home 26.7. No licensing/activation checks were targeted, bypassed, patched, or reverse-engineered. MobaXterm was inspected statically only; it was not launched. No proprietary payloads were extracted for redistribution.
 
 ## 1. Evidence sources and tooling

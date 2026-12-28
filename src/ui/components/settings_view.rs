@@ -598,8 +598,14 @@ fn network<'a>(app: &'a App, p: &'a Palette) -> El {
             "Network",
             "Keepalive, proxy defaults and known-host verification.",
         ))
-        .child(info_row("SSH keepalive", "30 seconds"))
-        .child(info_row("Default proxy", "None"))
+        .child(info_row(
+            "SSH keepalive",
+            "Every 30 seconds unless the saved host sets another interval",
+        ))
+        .child(info_row(
+            "Proxy",
+            "Set per host as a jump host or proxy command",
+        ))
         .child(info_row(
             "Known hosts",
             &crate::known_hosts::KnownHosts::default_path()

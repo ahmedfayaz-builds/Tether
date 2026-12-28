@@ -7,7 +7,7 @@ use crate::ui::state::{
     App, KeyboardPromptState, PasswordPrompt, ProfileForm, ProfileTab, Protocol, QuickConnectForm,
 };
 use crate::ui::theme::{self, Palette};
-use rune::{col, el, row, text, Color, Cursor, El, ScrollSpec, TextEdit};
+use rune::{col, el, row, text, Color, Cursor, El, ScrollSpec};
 
 pub fn view(app: &App) -> El {
     if let Some(tab_id) = app.pending_close {
@@ -213,6 +213,17 @@ fn general_tab<'a>(app: &'a App, form: &'a ProfileForm) -> El {
                     } else if form.auth == "None" {
                         form.auth = "Password".into();
                     }
+                    // Keep the port in step with the protocol when it still
+                    // holds the other protocol's default.
+                    match proto {
+                        Protocol::Telnet if matches!(form.port.text.as_str(), "22" | "0" | "") => {
+                            form.port.replace_text("23");
+                        }
+                        Protocol::Ssh if matches!(form.port.text.as_str(), "23" | "0" | "") => {
+                            form.port.replace_text("22");
+                        }
+                        _ => {}
+                    }
                 }
             })
             .child(
@@ -309,7 +320,9 @@ fn general_tab<'a>(app: &'a App, form: &'a ProfileForm) -> El {
                     labeled(
                         &p,
                         "Serial framing",
-                        field(&TextEdit::new("8N1"), "8N1", theme::BODY, &p),
+                        text("8 data bits, no parity, 1 stop bit (8N1)")
+                            .font(theme::BODY)
+                            .color(p.muted),
                     )
                     .grow(1.0)
                 } else {
@@ -650,45 +663,7 @@ fn appearance_tab<'a>(app: &'a App, form: &'a ProfileForm) -> El {
                             .on_edit(|s: &mut App| &mut s.profile.as_mut().unwrap().font_size).label("Font size"),
                     )
                     .w(120.0),
-                )
-                .child(
-                    labeled(
-                        &p,
-                        "Line height",
-                        field(&form.line_height, "1.35", theme::BODY, &p)
-                            .on_edit(|s: &mut App| &mut s.profile.as_mut().unwrap().line_height).label("Line height"),
-                    )
-                    .w(120.0),
                 ),
-        )
-        .child(
-            row()
-                .w_full()
-                .px(12.0)
-                .py(10.0)
-                .items_center()
-                .justify_between()
-                .radius(theme::RADIUS_MD)
-                .fill(p.card)
-                .border(1.0, p.border_soft)
-                .child(
-                    col()
-                        .gap(2.0)
-                        .child(text("Inherit global theme").font(theme::BODY_MED).color(p.text))
-                        .child(
-                            text("Use the application appearance and palette instead of a profile override.")
-                                .font(theme::TINY)
-                                .color(p.muted),
-                        ),
-                )
-                .child(
-                    switch(&p, form.inherit_theme)
-                        .label("Inherit global theme")
-                        .on_press(|s: &mut App| {
-                    if let Some(form) = s.profile.as_mut() {
-                        form.inherit_theme = !form.inherit_theme;
-                    }
-                })),
         )
 }
 

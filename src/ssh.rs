@@ -586,10 +586,7 @@ async fn connect_authenticated(
         },
         x11_target,
     };
-    let config = client::Config {
-        nodelay: true,
-        ..Default::default()
-    };
+    let config = client_config(profile);
     let proxy_command = profile
         .proxy_command
         .as_deref()
@@ -658,13 +655,47 @@ async fn connect_authenticated(
     Ok(session)
 }
 
+/// russh client settings for a profile: keepalives and compression come from
+/// the saved session instead of russh's defaults.
+pub(crate) fn client_config(profile: &SessionProfile) -> client::Config {
+    let mut preferred = russh::Preferred::default();
+    if profile.compression {
+        preferred.compression = std::borrow::Cow::Borrowed(&[
+            russh::compression::ZLIB_LEGACY,
+            russh::compression::ZLIB,
+            russh::compression::NONE,
+        ]);
+    }
+    client::Config {
+        nodelay: true,
+        keepalive_interval: (profile.keepalive_secs > 0)
+            .then(|| std::time::Duration::from_secs(profile.keepalive_secs)),
+        keepalive_max: 3,
+        preferred,
+        ..Default::default()
+    }
+}
+
+/// The user name to log in as when the profile leaves it empty: the local
+/// account name, as PuTTY and OpenSSH do, rather than `root`.
+pub(crate) fn default_login_user() -> String {
+    ["USER", "USERNAME", "LOGNAME"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty())
+        .unwrap_or_else(|| "root".to_string())
+}
+
 async fn authenticate_session(
     session: &mut client::Handle<ClientHandler>,
     profile: &SessionProfile,
     opts: &ConnectOptions,
 ) -> Result<()> {
+    let fallback_user;
     let user = if profile.username.is_empty() {
-        "root"
+        fallback_user = default_login_user();
+        fallback_user.as_str()
     } else {
         profile.username.as_str()
     };
@@ -1015,7 +1046,10 @@ pub async fn run_pty_session(
                     Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
                         sink_status(&sink, format!("remote exit signal: {signal_name:?}"));
                     }
-                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                    // OpenSSH sends EOF before exit-status, so keep reading
+                    // until the channel closes to pick up the exit code.
+                    Some(ChannelMsg::Eof) => {}
+                    Some(ChannelMsg::Close) | None => break,
                     Some(_) => {}
                 }
             }
@@ -1032,6 +1066,17 @@ pub async fn run_exec(
     profile: &SessionProfile,
     opts: &ConnectOptions,
     command: &str,
+) -> Result<(u32, Vec<u8>, Vec<u8>)> {
+    run_exec_with(profile, opts, command, false).await
+}
+
+/// Run one remote command. With `pty` set, a terminal is requested first,
+/// like `plink -t` / `ssh -t`, so programs that need one (sudo, top) work.
+pub async fn run_exec_with(
+    profile: &SessionProfile,
+    opts: &ConnectOptions,
+    command: &str,
+    pty: bool,
 ) -> Result<(u32, Vec<u8>, Vec<u8>)> {
     let forwards = Arc::new(Mutex::new(HashMap::new()));
     let session = connect_authenticated(profile, opts, forwards).await?;
@@ -1058,6 +1103,20 @@ pub async fn run_exec(
             .await
             .context("request X11 forwarding")?;
     }
+    if pty {
+        channel
+            .request_pty(
+                false,
+                &profile.terminal_type,
+                u32::from(profile.cols),
+                u32::from(profile.rows),
+                0,
+                0,
+                &[],
+            )
+            .await
+            .context("request pty")?;
+    }
     channel
         .exec(true, command)
         .await
@@ -1070,7 +1129,9 @@ pub async fn run_exec(
             Some(ChannelMsg::Data { data }) => stdout.extend_from_slice(&data),
             Some(ChannelMsg::ExtendedData { data, .. }) => stderr.extend_from_slice(&data),
             Some(ChannelMsg::ExitStatus { exit_status }) => code = exit_status,
-            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+            // Exit status usually arrives after EOF; wait for the close.
+            Some(ChannelMsg::Eof) => {}
+            Some(ChannelMsg::Close) | None => break,
             Some(_) => {}
         }
     }
@@ -1080,7 +1141,7 @@ pub async fn run_exec(
     Ok((code, stdout, stderr))
 }
 
-fn split_shell_words(spec: &str) -> Result<Vec<String>> {
+pub(crate) fn split_shell_words(spec: &str) -> Result<Vec<String>> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
@@ -1399,6 +1460,9 @@ fn run_serial_session(
             let mut reader = port;
             let mut buf = [0u8; 4096];
             loop {
+                if tx.is_closed() {
+                    break;
+                }
                 match reader.read(&mut buf) {
                     Ok(0) => continue,
                     Ok(n) => {
@@ -1540,12 +1604,15 @@ pub async fn run_session(
 async fn bridge_channel(mut channel: Channel<russh::client::Msg>, stream: TcpStream) -> Result<()> {
     let (mut rd, mut wr) = tokio::io::split(stream);
     let mut buf = vec![0u8; 32768];
+    let mut local_open = true;
     loop {
         tokio::select! {
-            r = rd.read(&mut buf) => match r {
+            r = rd.read(&mut buf), if local_open => match r {
                 Ok(0) => {
+                    // Half-close: tell the far side we're done sending, but
+                    // keep delivering its reply until it closes the channel.
                     let _ = channel.eof().await;
-                    break;
+                    local_open = false;
                 }
                 Ok(n) => {
                     if channel.data(&buf[..n]).await.is_err() { break; }
@@ -1556,11 +1623,16 @@ async fn bridge_channel(mut channel: Channel<russh::client::Msg>, stream: TcpStr
                 Some(ChannelMsg::Data { data }) => {
                     if wr.write_all(&data).await.is_err() { break; }
                 }
-                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                Some(ChannelMsg::Eof) => {
+                    let _ = wr.shutdown().await;
+                    if !local_open { break; }
+                }
+                Some(ChannelMsg::Close) | None => break,
                 Some(_) => {}
             }
         }
     }
+    let _ = wr.shutdown().await;
     Ok(())
 }
 
@@ -1655,7 +1727,7 @@ pub async fn run_tunnel(
             sink_status(
                 &sink,
                 format!(
-                    "local forward {bind} -> {}:{} (via {})",
+                    "local forward listening on {bind} -> {}:{} (via {})",
                     tunnel.dest_host, tunnel.dest_port, profile.host
                 ),
             );
@@ -2361,6 +2433,25 @@ impl SftpClient {
             .map_err(|e| anyhow!("rename {from} -> {to}: {e}"))
     }
 
+    /// Change a remote file's permission bits (`chmod 644 file`).
+    pub async fn chmod(&self, remote: &str, mode: u32) -> Result<()> {
+        let mut attrs = russh_sftp::protocol::FileAttributes::empty();
+        attrs.permissions = Some(mode & 0o7777);
+        self.sftp
+            .set_metadata(remote.to_string(), attrs)
+            .await
+            .map_err(|e| anyhow!("chmod {remote}: {e}"))
+    }
+
+    /// Whether a remote path exists and is a folder.
+    pub async fn is_dir(&self, remote: &str) -> bool {
+        self.sftp
+            .metadata(remote.to_string())
+            .await
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+    }
+
     pub async fn download_recursive(&self, remote: &str, local: &Path) -> Result<u64> {
         let entries = self.list(remote).await?;
         tokio::fs::create_dir_all(local).await?;
@@ -2414,6 +2505,27 @@ pub fn join_remote(base: &str, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn client_config_applies_keepalive_and_compression() {
+        let mut p = SessionProfile {
+            keepalive_secs: 0,
+            ..Default::default()
+        };
+        let c = client_config(&p);
+        assert!(c.keepalive_interval.is_none());
+        assert_eq!(c.preferred.compression[0], russh::compression::NONE);
+        p.keepalive_secs = 45;
+        p.compression = true;
+        let c = client_config(&p);
+        assert_eq!(c.keepalive_interval, Some(Duration::from_secs(45)));
+        assert_eq!(c.preferred.compression[0], russh::compression::ZLIB_LEGACY);
+    }
+
+    #[test]
+    fn empty_user_falls_back_to_a_local_account_name() {
+        assert!(!default_login_user().is_empty());
+    }
+
     use super::*;
 
     #[test]
