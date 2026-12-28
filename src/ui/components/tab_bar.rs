@@ -70,7 +70,7 @@ pub fn view(app: &App) -> El {
                     .radius(4.0)
                     .fill(Color::TRANSPARENT)
                     .hover_fill(p.border)
-                    .on_press(move |s: &mut App| s.close_tab(index))
+                    .on_press(move |s: &mut App| s.request_close_tab(index))
                     .child(glyph(&icons::CLOSE, 11.0, p.muted)),
             );
         tabs = tabs.child(el().key(format!("tab-{index}")).child(chip));

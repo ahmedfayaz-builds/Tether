@@ -308,23 +308,12 @@ fn terminal<'a>(app: &'a App, p: &'a Palette) -> El {
         ))
         .child(setting_row(
             p,
-            "Blinking cursor",
-            "Keep a visible cursor indicator in terminal sessions.",
-            switch(p, app.settings.cursor_blink)
-                .label("Blinking cursor")
+            "Show cursor",
+            "Draw the cursor block in connected terminal panes.",
+            switch(p, app.settings.show_cursor)
+                .label("Show cursor")
                 .on_press(|s: &mut App| {
-                    s.settings.cursor_blink = !s.settings.cursor_blink;
-                    s.persist();
-                }),
-        ))
-        .child(setting_row(
-            p,
-            "Copy on select",
-            "Copy selected terminal text to the clipboard automatically.",
-            switch(p, app.settings.copy_on_select)
-                .label("Copy on select")
-                .on_press(|s: &mut App| {
-                    s.settings.copy_on_select = !s.settings.copy_on_select;
+                    s.settings.show_cursor = !s.settings.show_cursor;
                     s.persist();
                 }),
         ))

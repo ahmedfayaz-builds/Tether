@@ -3,7 +3,8 @@ use crate::ui::icons;
 use crate::ui::state::{App, Protocol, SplitDir, TerminalPane, ToastTone};
 use crate::ui::theme::{self, Palette};
 use rune::tok::TextStyle;
-use rune::{col, el, row, text, text_input, Align, Color, Cursor, El, ScrollSpec};
+use crate::terminal::{Cell, Color as VtColor, Line, Style as VtStyle};
+use rune::{col, el, rich, row, text, text_input, Align, Color, Cursor, El, ScrollSpec, Span};
 
 pub fn view(app: &App) -> El {
     let p = app.palette();
@@ -193,44 +194,22 @@ fn terminal_host_line(terminal: &TerminalPane) -> String {
     }
 }
 
-fn terminal_view<'a>(_app: &'a App, p: &'a Palette, terminal: &'a TerminalPane) -> El {
-    let lines = terminal.lines();
+fn terminal_view<'a>(app: &'a App, p: &'a Palette, terminal: &'a TerminalPane) -> El {
     let style = TextStyle::new(terminal.font_size.max(10) as f32, 400.0).mono();
+    let vt = &terminal.vt;
+    let show_cursor =
+        app.settings.show_cursor && vt.cursor_visible && (terminal.connected || terminal.connecting);
+    let cursor_row = vt.scrollback.len() + vt.cursor_y;
     let mut body = col().w_full().px(16.0).py(16.0).gap(2.0);
-    for (index, line) in lines.iter().enumerate() {
-        if line.is_empty() {
-            body = body.child(text(" ").font(style).color(p.text));
-            continue;
-        }
-        let trimmed = line.trim_start();
-        let lowered = trimmed.to_ascii_lowercase();
-        let color = if line.starts_with("[error]")
-            || lowered.starts_with("error")
-            || lowered.contains("error:")
-        {
-            p.error
-        } else if line.starts_with("[disconnected]") || line.starts_with("Connecting to") {
-            p.muted
-        } else if line.starts_with("Opening ") || trimmed.starts_with('$') {
-            p.accent
-        } else if lowered.starts_with("warn") || lowered.starts_with("warning") {
-            p.warning
-        } else if lowered.starts_with("ok") || lowered.starts_with("success") {
-            p.success
-        } else if trimmed.starts_with('#') || trimmed.starts_with("//") {
-            p.muted
-        } else if trimmed.starts_with('+') && !trimmed.starts_with("++") {
-            p.success
-        } else if trimmed.starts_with('-') && !trimmed.starts_with("--") {
-            p.error
-        } else {
-            p.text
-        };
+    for (index, line) in vt.scrollback.iter().chain(vt.lines.iter()).enumerate() {
+        let cursor_col = (show_cursor && index == cursor_row).then_some(vt.cursor_x);
+        let (content, spans) = styled_line(p, line, cursor_col);
         body = body.child(
-            text(line.clone())
+            rich(content, spans)
                 .key(format!("term-line-{index}"))
                 .font(style)
-                .color(color)
+                .color(p.text)
+                .single_line()
                 .w_full(),
         );
     }
@@ -241,6 +220,159 @@ fn terminal_view<'a>(_app: &'a App, p: &'a Palette, terminal: &'a TerminalPane) 
         .min_h(0.0)
         .scroll(ScrollSpec::stick_bottom())
         .child(body)
+}
+
+/// One terminal line as text plus colour spans taken from the VT model's cell styles
+/// (SGR colours, bold, dim, italic, underline, reverse), with the cursor cell drawn as a
+/// block. Lines Tether writes itself ("[error] ...", "[disconnected]") get a tint.
+fn styled_line(p: &Palette, line: &Line, cursor_col: Option<usize>) -> (String, Vec<Span>) {
+    let mut cells: &[Cell] = &line.cells;
+    // Drop trailing blank cells, but keep everything up to the cursor.
+    let keep = cursor_col.map_or(0, |x| x + 1);
+    while cells.len() > keep
+        && cells
+            .last()
+            .is_some_and(|c| c.ch == ' ' && c.style.bg == VtColor::Default && !c.style.reverse)
+    {
+        cells = &cells[..cells.len() - 1];
+    }
+    let mut content = String::new();
+    let mut spans = Vec::new();
+    let mut run_start = 0usize;
+    let mut run_style: Option<(VtStyle, bool)> = None;
+    let width = cells.len().max(keep);
+    for x in 0..width {
+        let cell = cells.get(x).copied().unwrap_or_default();
+        let is_cursor = cursor_col == Some(x);
+        let key = (cell.style, is_cursor);
+        if run_style != Some(key) {
+            if let Some((style, cursor)) = run_style {
+                if let Some(span) = cell_span(p, style, cursor, run_start, content.len()) {
+                    spans.push(span);
+                }
+            }
+            run_start = content.len();
+            run_style = Some(key);
+        }
+        content.push(if cell.ch == '\0' { ' ' } else { cell.ch });
+    }
+    if let Some((style, cursor)) = run_style {
+        if let Some(span) = cell_span(p, style, cursor, run_start, content.len()) {
+            spans.push(span);
+        }
+    }
+    if spans.is_empty() && !content.is_empty() {
+        let tint = if content.starts_with("[error]") {
+            Some(p.error)
+        } else if content.starts_with("[disconnected]") || content.starts_with("Connecting to") {
+            Some(p.muted)
+        } else {
+            None
+        };
+        if let Some(color) = tint {
+            spans.push(Span::new(0, content.len()).color(color));
+        }
+    }
+    if content.is_empty() {
+        content.push(' ');
+    }
+    (content, spans)
+}
+
+fn cell_span(p: &Palette, style: VtStyle, cursor: bool, start: usize, end: usize) -> Option<Span> {
+    if start == end || (style == VtStyle::default() && !cursor) {
+        return None;
+    }
+    let mut fg = ansi_color(p, style.fg, true);
+    let mut bg = match style.bg {
+        VtColor::Default => None,
+        other => Some(ansi_color(p, other, false)),
+    };
+    if style.reverse {
+        let new_bg = fg;
+        fg = bg.unwrap_or(p.bg);
+        bg = Some(new_bg);
+    }
+    if cursor {
+        bg = Some(p.accent);
+        fg = p.bg;
+    }
+    if style.dim {
+        fg = fg.alpha(0.6);
+    }
+    let mut span = Span::new(start, end).color(fg);
+    if let Some(bg) = bg {
+        span = span.bg(bg, 0.0);
+    }
+    if style.bold {
+        span = span.weight(600.0);
+    }
+    if style.italic {
+        span = span.italic();
+    }
+    if style.underline {
+        span = span.underline(fg);
+    }
+    Some(span)
+}
+
+/// Map a VT colour to the theme: the 16 ANSI colours follow the palette, 16-231 are the
+/// xterm colour cube and 232-255 its grey ramp.
+fn ansi_color(p: &Palette, color: VtColor, foreground: bool) -> Color {
+    match color {
+        VtColor::Default => {
+            if foreground {
+                p.text
+            } else {
+                p.bg
+            }
+        }
+        VtColor::Rgb(r, g, b) => Color::srgb_u8(r, g, b),
+        VtColor::Indexed(i) if i < 16 => {
+            let base = match i % 8 {
+                0 => {
+                    if p.dark {
+                        Color::srgb_u8(0x4a, 0x4f, 0x5c)
+                    } else {
+                        Color::srgb_u8(0x3c, 0x3f, 0x47)
+                    }
+                }
+                1 => p.error,
+                2 => p.success,
+                3 => p.warning,
+                4 => p.blue,
+                5 => p.purple,
+                6 => {
+                    if p.dark {
+                        Color::srgb_u8(0x4f, 0xc9, 0xd4)
+                    } else {
+                        Color::srgb_u8(0x0e, 0x7f, 0x8a)
+                    }
+                }
+                _ => p.text_secondary,
+            };
+            if i < 8 {
+                base
+            } else if i == 8 {
+                p.muted
+            } else if i == 15 {
+                p.text
+            } else if p.dark {
+                base.mix(Color::WHITE, 0.25)
+            } else {
+                base.mix(Color::BLACK, 0.15)
+            }
+        }
+        VtColor::Indexed(i) if i < 232 => {
+            let i = i - 16;
+            let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+            Color::srgb_u8(level(i / 36), level((i / 6) % 6), level(i % 6))
+        }
+        VtColor::Indexed(i) => {
+            let v = 8 + (i - 232) * 10;
+            Color::srgb_u8(v, v, v)
+        }
+    }
 }
 
 fn quick_bar<'a>(app: &'a App, p: &'a Palette, terminal: &'a TerminalPane, broadcast: bool) -> El {
@@ -344,4 +476,49 @@ fn quick_bar<'a>(app: &'a App, p: &'a Palette, terminal: &'a TerminalPane, broad
                 ),
         )
         .child(primary_button(p, "Send").on_press(|s: &mut App| s.submit_command()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::{palette, ThemeKind};
+
+    #[test]
+    fn styled_line_keeps_sgr_colours_and_draws_the_cursor() {
+        let p = palette(ThemeKind::Obsidian);
+        let mut vt = crate::terminal::Terminal::new(40, 2);
+        vt.feed(b"\x1b[1;32mok\x1b[0m -rw-r--r-- plain");
+        let (content, spans) = styled_line(&p, &vt.lines[0], Some(vt.cursor_x));
+        assert!(content.starts_with("ok -rw-r--r-- plain"));
+        // "ok" is bold green; the permissions text is not coloured by guesswork.
+        assert_eq!((spans[0].start, spans[0].end), (0, 2));
+        assert_eq!(spans[0].color, Some(p.success));
+        assert_eq!(spans[0].weight, Some(600.0));
+        // The cursor cell (just after "plain") gets the accent block.
+        let cursor = spans.last().unwrap();
+        assert_eq!(cursor.start as usize, vt.cursor_x);
+        assert_eq!(cursor.bg, Some(p.accent));
+        assert_eq!(spans.len(), 2);
+    }
+
+    #[test]
+    fn app_messages_are_tinted_and_blank_lines_render() {
+        let p = palette(ThemeKind::Obsidian);
+        let mut vt = crate::terminal::Terminal::new(40, 3);
+        vt.feed(b"[error] connection refused\r\n");
+        let (_, spans) = styled_line(&p, &vt.lines[0], None);
+        assert_eq!(spans[0].color, Some(p.error));
+        let (content, spans) = styled_line(&p, &vt.lines[2], None);
+        assert_eq!(content, " ");
+        assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn ansi_cube_and_grey_ramp_map_to_xterm_values() {
+        let p = palette(ThemeKind::Obsidian);
+        assert_eq!(ansi_color(&p, VtColor::Indexed(196), true), Color::srgb_u8(255, 0, 0));
+        assert_eq!(ansi_color(&p, VtColor::Indexed(232), true), Color::srgb_u8(8, 8, 8));
+        assert_eq!(ansi_color(&p, VtColor::Rgb(1, 2, 3), true), Color::srgb_u8(1, 2, 3));
+        assert_eq!(ansi_color(&p, VtColor::Default, false), p.bg);
+    }
 }

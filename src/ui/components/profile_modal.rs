@@ -10,6 +10,9 @@ use crate::ui::theme::{self, Palette};
 use rune::{col, el, row, text, Color, Cursor, El, ScrollSpec, TextEdit};
 
 pub fn view(app: &App) -> El {
+    if let Some(tab_id) = app.pending_close {
+        return close_confirm_view(app, tab_id);
+    }
     if let Some(prompt) = app.keyboard_prompt.as_ref() {
         return keyboard_view(app, prompt);
     }
@@ -802,6 +805,65 @@ fn quick_view<'a>(app: &'a App, form: &'a QuickConnectForm) -> El {
         )
         .child(footer);
 
+    modal_backdrop(&p, panel)
+}
+
+fn close_confirm_view(app: &App, tab_id: u64) -> El {
+    let p = app.palette();
+    let title = app
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .map(|tab| tab.title.clone())
+        .unwrap_or_else(|| "this tab".into());
+    let panel = col()
+        .key("close-confirm-panel")
+        .role("alertdialog")
+        .label("Close tab with an active session")
+        .w(420.0)
+        .max_w_frac(0.92)
+        .radius(theme::RADIUS_XL)
+        .fill(p.elevated)
+        .border(1.0, p.border_strong)
+        .shadow(18.0, 48.0, Color::BLACK.alpha(0.48))
+        .on_escape(|s: &mut App, _| s.pending_close = None)
+        .child(
+            col()
+                .w_full()
+                .px(20.0)
+                .pt(16.0)
+                .pb(12.0)
+                .gap(6.0)
+                .child(text("Close this session?").font(theme::TITLE).color(p.text))
+                .child(
+                    text(format!(
+                        "{title} is still connected. Closing the tab ends the session."
+                    ))
+                    .font(theme::SMALL)
+                    .color(p.muted)
+                    .wrap(),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .px(20.0)
+                .py(12.0)
+                .gap(8.0)
+                .items_center()
+                .justify_end()
+                .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+                .child(
+                    secondary_button(&p, "Keep open")
+                        .key("close-confirm-cancel")
+                        .on_press(|s: &mut App| s.pending_close = None),
+                )
+                .child(
+                    primary_button(&p, "Close tab")
+                        .key("close-confirm-ok")
+                        .on_press(|s: &mut App| s.confirm_close_tab()),
+                ),
+        );
     modal_backdrop(&p, panel)
 }
 

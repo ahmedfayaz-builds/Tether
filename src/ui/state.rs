@@ -879,8 +879,8 @@ pub struct SettingsState {
     pub category: SettingsCategory,
     pub font_size: u16,
     pub scrollback: u16,
-    pub cursor_blink: bool,
-    pub copy_on_select: bool,
+    /// Draw the cursor block in terminal panes.
+    pub show_cursor: bool,
     pub confirm_close: bool,
     pub vault_enabled: bool,
     pub auto_lock_minutes: u16,
@@ -895,8 +895,7 @@ impl Default for SettingsState {
             category: SettingsCategory::Appearance,
             font_size: 14,
             scrollback: 10_000,
-            cursor_blink: true,
-            copy_on_select: false,
+            show_cursor: true,
             confirm_close: true,
             vault_enabled: true,
             auto_lock_minutes: 15,
@@ -1240,6 +1239,8 @@ pub struct App {
     pub quick_connect: Option<QuickConnectForm>,
     pub tunnel_form: Option<TunnelForm>,
     pub password_prompt: Option<PasswordPrompt>,
+    /// Tab id waiting for the user to confirm closing it (Settings > Confirm tab close).
+    pub pending_close: Option<u64>,
     pub keyboard_prompt: Option<KeyboardPromptState>,
     pub vault: Option<Vault>,
     pub vault_path: PathBuf,
@@ -1340,6 +1341,7 @@ impl App {
             font_size: saved.settings.font_size.round().clamp(10.0, 24.0) as u16,
             scrollback: saved.settings.scrollback_lines.clamp(500, 50_000) as u16,
             confirm_close: saved.settings.confirm_close,
+            show_cursor: saved.settings.show_cursor,
             ..Default::default()
         };
         let _ = &mut settings;
@@ -1396,6 +1398,7 @@ impl App {
             quick_connect: None,
             tunnel_form: None,
             password_prompt: None,
+            pending_close: None,
             keyboard_prompt: None,
             vault: None,
             vault_path: Vault::default_path(),
@@ -1512,6 +1515,7 @@ impl App {
         self.saved.settings.theme = theme::theme_config_name(self.theme).into();
         self.saved.settings.font_size = self.settings.font_size as f32;
         self.saved.settings.scrollback_lines = self.settings.scrollback as usize;
+        self.saved.settings.show_cursor = self.settings.show_cursor;
         self.saved.settings.confirm_close = self.settings.confirm_close;
         self.saved.settings.sftp_follow = self.follow_cd;
         if let Err(err) = store.save(&self.saved) {
@@ -1556,6 +1560,12 @@ impl App {
             "quick" => {
                 self.quick_connect = Some(QuickConnectForm::new());
             }
+            "terminal" | "close-confirm" => {
+                self.open_preview_terminal();
+                if name == "close-confirm" {
+                    self.request_close_tab(self.active_tab);
+                }
+            }
             "light" => {
                 self.theme = ThemeKind::Light;
             }
@@ -1570,6 +1580,53 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// A terminal tab with sample coloured output, for headless previews of the
+    /// terminal view. It is not connected to anything.
+    fn open_preview_terminal(&mut self) {
+        let session = Session {
+            name: "web-01".into(),
+            user: "deploy".into(),
+            host: "web-01.example.net".into(),
+            ..Default::default()
+        };
+        let tab_id = self.alloc_id();
+        let pane_id = self.alloc_id();
+        let mut pane = self.make_terminal(&session, pane_id);
+        pane.connected = true;
+        pane.connecting = false;
+        pane.status = "Connected".into();
+        pane.feed_text(concat!(
+            "Last login: Mon Dec 28 09:12:44 2026 from 10.0.0.7\r\n",
+            "\x1b[1;32mdeploy@web-01\x1b[0m:\x1b[1;34m~/app\x1b[0m$ ls -l --color\r\n",
+            "total 24\r\n",
+            "drwxr-xr-x 2 deploy deploy 4096 Dec 28 09:10 \x1b[1;34mconfig\x1b[0m\r\n",
+            "-rwxr-xr-x 1 deploy deploy  812 Dec 28 09:10 \x1b[1;32mdeploy.sh\x1b[0m\r\n",
+            "-rw-r--r-- 1 deploy deploy 2201 Dec 28 09:10 README.md\r\n",
+            "lrwxrwxrwx 1 deploy deploy   11 Dec 28 09:10 \x1b[1;36mcurrent\x1b[0m -> releases/42\r\n",
+            "\x1b[1;32mdeploy@web-01\x1b[0m:\x1b[1;34m~/app\x1b[0m$ git status -s\r\n",
+            " \x1b[31mM\x1b[0m deploy.sh\r\n",
+            "\x1b[32mA\x1b[0m  config/nginx.conf\r\n",
+            "\x1b[1;32mdeploy@web-01\x1b[0m:\x1b[1;34m~/app\x1b[0m$ systemctl status app --no-pager\r\n",
+            "\x1b[1;32m\u{25cf}\x1b[0m app.service - App server\r\n",
+            "     Active: \x1b[1;32mactive (running)\x1b[0m since Mon 2026-12-28 08:00:01 UTC\r\n",
+            "\x1b[2m-- warnings are shown in yellow --\x1b[0m \x1b[33mdisk 81% full\x1b[0m\r\n",
+            "\x1b[1;32mdeploy@web-01\x1b[0m:\x1b[1;34m~/app\x1b[0m$ ",
+        ));
+        self.tabs.push(UiTab {
+            id: tab_id,
+            title: session.name.clone(),
+            subtitle: session.endpoint(),
+            protocol: Protocol::Ssh,
+            status: Status::Connected,
+            kind: TabKind::Terminal,
+            panes: vec![pane],
+            layout: Some(PaneNode::Leaf(pane_id)),
+            active_pane: pane_id,
+            profile: None,
+        });
+        self.active_tab = self.tabs.len() - 1;
     }
 
     pub fn open_settings_tab(&mut self) {
@@ -2348,6 +2405,28 @@ impl App {
         }
     }
 
+    /// Close a tab from the UI. When "Confirm tab close" is on and the tab has a live
+    /// or connecting session, ask first instead of dropping the session.
+    pub fn request_close_tab(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let live = tab.panes.iter().any(|pane| pane.connected || pane.connecting);
+        if self.settings.confirm_close && live {
+            self.pending_close = Some(tab.id);
+        } else {
+            self.close_tab(index);
+        }
+    }
+
+    pub fn confirm_close_tab(&mut self) {
+        if let Some(id) = self.pending_close.take() {
+            if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+                self.close_tab(index);
+            }
+        }
+    }
+
     pub fn close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
@@ -2982,12 +3061,19 @@ impl App {
                     .enable_all()
                     .build()
                 {
-                    runtime.block_on(async {
+                    // Re-read the agent afterwards so the list shows what it really
+                    // holds (before, any removal reported the agent as unreachable).
+                    let result = runtime.block_on(async {
                         let socket = agent::default_socket_name();
                         let _ = agent::remove_identity(&socket, &blob).await;
+                        agent::list_identities(&socket)
+                            .await
+                            .map_err(|e| e.to_string())
                     });
+                    let _ = event_tx.send(AppEvent::Agent(result));
+                } else {
+                    let _ = event_tx.send(AppEvent::Agent(Err(id_owned)));
                 }
-                let _ = event_tx.send(AppEvent::Agent(Err(id_owned)));
                 if let Some(wake) = &waker {
                     wake();
                 }
@@ -3003,12 +3089,15 @@ impl App {
                 .enable_all()
                 .build()
             {
-                runtime.block_on(async {
+                let result = runtime.block_on(async {
                     let socket = agent::default_socket_name();
                     let _ = agent::remove_all(&socket).await;
+                    agent::list_identities(&socket)
+                        .await
+                        .map_err(|e| e.to_string())
                 });
+                let _ = event_tx.send(AppEvent::Agent(result));
             }
-            let _ = event_tx.send(AppEvent::Agent(Ok(Vec::new())));
             if let Some(wake) = &waker {
                 wake();
             }
@@ -3179,7 +3268,32 @@ impl App {
             }
             return;
         }
-        let port = form.port.text.trim().parse::<u16>().unwrap_or(22);
+        // Names identify hosts everywhere (tunnels, `--load`, the palette), so they
+        // must be unique; the saved config matches them without regard to case.
+        let clash = self.sessions.iter().any(|s| {
+            s.name.eq_ignore_ascii_case(&name)
+                && form.editing.as_deref() != Some(s.name.as_str())
+        });
+        if clash {
+            if let Some(form) = self.profile.as_mut() {
+                form.error = Some(format!("A host named \"{name}\" already exists"));
+            }
+            return;
+        }
+        let port_text = form.port.text.trim();
+        let port = if port_text.is_empty() {
+            22
+        } else {
+            match port_text.parse::<u16>() {
+                Ok(port) if port > 0 => port,
+                _ => {
+                    if let Some(form) = self.profile.as_mut() {
+                        form.error = Some("Port must be a number from 1 to 65535".into());
+                    }
+                    return;
+                }
+            }
+        };
         let baud = form.baud.text.trim().parse::<u32>().unwrap_or(9600);
         let font_size = form.font_size.text.trim().parse::<u16>().unwrap_or(14);
         let tags: Vec<String> = form
@@ -3190,6 +3304,14 @@ impl App {
             .filter(|t| !t.is_empty())
             .collect();
         let editing = form.editing.clone();
+        if let Some(old) = editing.as_ref().filter(|old| **old != name) {
+            // A rename keeps saved forwards pointing at the host.
+            for tunnel in &mut self.tunnels {
+                if &tunnel.session == old {
+                    tunnel.session = name.clone();
+                }
+            }
+        }
         if let Some(existing) = editing
             .as_ref()
             .and_then(|old| self.sessions.iter_mut().find(|s| &s.name == old))
@@ -3615,7 +3737,12 @@ impl App {
     }
 
     pub fn palette_move(&mut self, delta: i32) {
-        let count = self.palette_items().len();
+        // Only the drawn results can be selected, so Up from the top never lands on
+        // an item the user can't see.
+        let count = self
+            .palette_items()
+            .len()
+            .min(crate::ui::components::command_palette::PALETTE_MAX_RESULTS);
         if count == 0 {
             self.palette_selected = 0;
             return;
@@ -3642,6 +3769,7 @@ impl App {
         self.quick_connect = None;
         self.tunnel_form = None;
         self.password_prompt = None;
+        self.pending_close = None;
         self.cancel_keyboard_prompt();
     }
 
@@ -3959,6 +4087,18 @@ pub fn poll(s: &mut App, now: f64, _tx: &mut Tx) -> bool {
 }
 
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // While a dialog is open (a password or 2FA prompt, an editor, a confirmation),
+    // global shortcuts must not switch tabs or open other views behind it: a password
+    // typed into the prompt would otherwise go to whatever tab became active.
+    let dialog_open = s.profile.is_some()
+        || s.quick_connect.is_some()
+        || s.tunnel_form.is_some()
+        || s.password_prompt.is_some()
+        || s.keyboard_prompt.is_some()
+        || s.pending_close.is_some();
+    if dialog_open && (ev.mods.cmd || matches!(ev.key, Key::Command(_))) {
+        return false;
+    }
     if ev.is_command('k') {
         if s.palette_open {
             s.palette_open = false;
@@ -4013,6 +4153,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             || s.tunnel_form.is_some()
             || s.password_prompt.is_some()
             || s.keyboard_prompt.is_some()
+            || s.pending_close.is_some()
         {
             s.close_overlays();
             return true;
@@ -4041,6 +4182,12 @@ pub fn scene_midnight(app: &mut App) {
 }
 pub fn scene_charcoal(app: &mut App) {
     app.apply_preview("charcoal");
+}
+pub fn scene_terminal(app: &mut App) {
+    app.apply_preview("terminal");
+}
+pub fn scene_close_confirm(app: &mut App) {
+    app.apply_preview("close-confirm");
 }
 pub fn scene_light(app: &mut App) {
     app.apply_preview("light");
@@ -4091,6 +4238,8 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("midnight", scene_midnight),
     ("charcoal", scene_charcoal),
     ("light", scene_light),
+    ("terminal", scene_terminal),
+    ("close-confirm", scene_close_confirm),
 ];
 
 #[cfg(test)]
@@ -4384,6 +4533,101 @@ mod tests {
         app.submit_quick_connect();
         assert!(app.quick_connect.is_none());
         assert_eq!(app.active_tab().unwrap().title, "root@127.0.0.1:1");
+    }
+
+    #[test]
+    fn closing_a_live_tab_asks_first_when_confirm_close_is_on() {
+        let mut app = App::default();
+        app.open_preview_terminal();
+        assert!(app.settings.confirm_close);
+        app.request_close_tab(0);
+        assert!(app.pending_close.is_some());
+        assert_eq!(app.tabs.len(), 1);
+        // Escape / "Keep open" leaves the tab.
+        app.close_overlays();
+        assert!(app.pending_close.is_none());
+        assert_eq!(app.tabs.len(), 1);
+        app.request_close_tab(0);
+        app.confirm_close_tab();
+        assert!(app.tabs.is_empty());
+        // With the setting off, or once the session has ended, it closes at once.
+        app.open_preview_terminal();
+        app.settings.confirm_close = false;
+        app.request_close_tab(0);
+        assert!(app.tabs.is_empty());
+        app.settings.confirm_close = true;
+        app.open_preview_terminal();
+        app.tabs[0].panes[0].connected = false;
+        app.tabs[0].panes[0].connecting = false;
+        app.request_close_tab(0);
+        assert!(app.tabs.is_empty());
+    }
+
+    #[test]
+    fn profile_names_must_be_unique_and_ports_valid() {
+        let mut app = App::default();
+        app.sessions.push(sample_session());
+        app.open_new_profile();
+        {
+            let form = app.profile.as_mut().unwrap();
+            form.name.replace_text("Edge-Box");
+            form.host.replace_text("192.0.2.11");
+        }
+        app.save_profile();
+        let error = app.profile.as_ref().unwrap().error.clone().unwrap();
+        assert!(error.contains("already exists"), "{error}");
+        {
+            let form = app.profile.as_mut().unwrap();
+            form.name.replace_text("edge-2");
+            form.port.replace_text("70000");
+        }
+        app.save_profile();
+        let error = app.profile.as_ref().unwrap().error.clone().unwrap();
+        assert!(error.contains("Port"), "{error}");
+        app.profile.as_mut().unwrap().port.replace_text("2200");
+        app.save_profile();
+        assert!(app.profile.is_none());
+        assert_eq!(app.sessions.len(), 2);
+    }
+
+    #[test]
+    fn renaming_a_host_keeps_its_forwards() {
+        let mut app = App::default();
+        app.sessions.push(sample_session());
+        app.tunnels.push(TunnelRow {
+            id: 1,
+            name: "db".into(),
+            kind: TunnelKind::Local,
+            bind: "127.0.0.1:5432".into(),
+            dest: "10.0.0.5:5432".into(),
+            session: "edge-box".into(),
+            active: false,
+            latency_ms: 0,
+        });
+        app.open_profile("edge-box");
+        app.profile.as_mut().unwrap().name.replace_text("edge-renamed");
+        app.save_profile();
+        assert!(app.profile.is_none());
+        assert_eq!(app.tunnels[0].session, "edge-renamed");
+    }
+
+    #[test]
+    fn palette_selection_stays_within_drawn_results() {
+        let mut app = App::default();
+        for i in 0..80 {
+            app.sessions.push(Session {
+                name: format!("host-{i:02}"),
+                host: format!("192.0.2.{i}"),
+                ..Default::default()
+            });
+        }
+        app.open_palette();
+        assert!(app.palette_items().len() > crate::ui::components::command_palette::PALETTE_MAX_RESULTS);
+        app.palette_move(-1);
+        assert_eq!(
+            app.palette_selected,
+            crate::ui::components::command_palette::PALETTE_MAX_RESULTS - 1
+        );
     }
 
     #[test]

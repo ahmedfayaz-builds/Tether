@@ -267,7 +267,9 @@ pub fn theme_config_name(kind: ThemeKind) -> &'static str {
     kind.stored_name()
 }
 
-pub const TINY: TextStyle = TextStyle::new(12.0, 400.0).mono();
+/// Small supporting text (descriptions, hints, counts). Proportional, like SMALL;
+/// use MONO_TINY for paths, keys and other values that should line up.
+pub const TINY: TextStyle = TextStyle::new(12.0, 400.0);
 pub const SMALL: TextStyle = TextStyle::new(12.0, 400.0);
 pub const BODY: TextStyle = TextStyle::new(14.0, 400.0);
 pub const BODY_MED: TextStyle = TextStyle::new(14.0, 500.0);

@@ -258,6 +258,7 @@ pub fn view(app: &App) -> El {
         || app.quick_connect.is_some()
         || app.password_prompt.is_some()
         || app.keyboard_prompt.is_some()
+        || app.pending_close.is_some()
     {
         root = root.child(profile_modal::view(app));
     }

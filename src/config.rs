@@ -363,6 +363,8 @@ pub struct Settings {
     pub strict_host_keys: bool,
     #[serde(default = "default_scrollback")]
     pub scrollback_lines: usize,
+    #[serde(default = "yes")]
+    pub show_cursor: bool,
 }
 
 fn default_theme() -> String {
@@ -393,6 +395,7 @@ impl Default for Settings {
             store_passwords: true,
             strict_host_keys: false,
             scrollback_lines: default_scrollback(),
+            show_cursor: true,
         }
     }
 }
