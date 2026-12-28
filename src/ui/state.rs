@@ -3089,8 +3089,16 @@ impl App {
                         .map_err(|err| format!("Could not create key folder: {err}"))?;
                 }
             }
-            std::fs::write(&full_path, contents)
-                .map_err(|err| format!("Could not write key file: {err}"))
+            ppk::write_private_file(&full_path, contents.as_bytes(), false).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!(
+                        "A key file already exists at {}. Choose another output path or comment.",
+                        full_path.display()
+                    )
+                } else {
+                    format!("Could not write key file: {err}")
+                }
+            })
         })();
         if let Err(err) = write_result {
             self.keygen.result = Some(Err(err));
@@ -4247,6 +4255,28 @@ mod tests {
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(contents.contains("PuTTY-User-Key-File-3"));
         assert_eq!(app.keygen.passphrase.text, "");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "private key must be owner-only");
+        }
+    }
+
+    #[test]
+    fn keygen_refuses_to_overwrite_existing_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id_existing.ppk");
+        std::fs::write(&path, "existing key").unwrap();
+        let mut app = App::default();
+        app.keygen.comment.replace_text("ops@edge");
+        app.keygen
+            .output
+            .replace_text(path.to_string_lossy().to_string());
+        app.generate_key();
+        let err = app.keygen.result.as_ref().unwrap().as_ref().unwrap_err();
+        assert!(err.contains("already exists"), "unexpected error: {err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "existing key");
     }
 
     #[test]

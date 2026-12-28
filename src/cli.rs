@@ -1392,22 +1392,13 @@ fn write_output(path: &Path, data: &[u8], force: bool) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true);
-    if !force {
-        opts.create_new(true);
-    } else {
-        opts.truncate(true);
-    }
-    let mut f = opts
-        .open(path)
-        .with_context(|| format!("create {}", path.display()))?;
-    f.write_all(data)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    crate::ppk::write_private_file(path, data, force).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            anyhow::anyhow!("{} already exists (use --force to overwrite)", path.display())
+        } else {
+            anyhow::Error::new(err).context(format!("create {}", path.display()))
+        }
+    })?;
     Ok(())
 }
 

@@ -12,6 +12,8 @@ cargo build
 cargo test
 ```
 
+On Linux, install the udev headers first (needed by the `serialport` crate), for example `sudo apt-get install libudev-dev pkg-config` on Debian/Ubuntu. Windows and macOS need no extra system packages.
+
 Default GUI rendering uses the native GPU-rendered [Rune](https://github.com/anomalyco/rune) framework, pinned to `dev` rev `3f9d33d8065f28a6d164a2b33dad06fbbf497d77`, with `ring` crypto. No system OpenSSL/libssh2 is required. Rune also renders the app headlessly to PNG and exposes its element tree for verification.
 
 ## Run
@@ -140,7 +142,7 @@ cargo test --lib
 cargo test --test ssh_integration
 ```
 
-- 66 unit tests: PPK v2/v3 + RSA/Ed25519/ECDSA/DSA, MAC tamper, encrypted OpenSSH round-trip, imports, known_hosts, terminal, Telnet, vault, diagnostics + Wake-on-LAN, agent, config + ForwardAgent/ForwardX11 round-trip, X11 display/Xauthority parsing, CA host-certificate validation/mismatch, integrations hooks, keyboard-interactive prompt fill, plus Rune UI state/runtime tests for clean empty startup, preview scenes, profile persistence/reload, snippet add/run/delete, palette filtering/keyboard selection/clicking + history commands, SFTP local navigation, tunnel/agent toggles, split-tab both-worker close, quick-connect reconnect, terminal settings, real key generation to a temp file, quick connect validation, opened-session worker failure handling, theme palettes and a headless Rune runtime click test.
+- 68 unit tests: PPK v2/v3 + RSA/Ed25519/ECDSA/DSA, MAC tamper, encrypted OpenSSH round-trip, imports, known_hosts, terminal, Telnet, vault, diagnostics + Wake-on-LAN, agent, config + ForwardAgent/ForwardX11 round-trip, X11 display/Xauthority parsing, CA host-certificate validation/mismatch, integrations hooks, keyboard-interactive prompt fill, plus Rune UI state/runtime tests for clean empty startup, preview scenes, profile persistence/reload, snippet add/run/delete, palette filtering/keyboard selection/clicking + history commands, SFTP local navigation, tunnel/agent toggles, split-tab both-worker close, quick-connect reconnect, terminal settings, real key generation to an owner-only temp file, refusing to overwrite an existing key file, quick connect validation, opened-session worker failure handling, theme palettes and a headless Rune runtime click test.
 - 7 mock-SSH integration tests: exec + exit status, PTY stream/echo/close, local forward over `direct-tcpip`, shared-connection `-nc` direct-tcpip bridging, full shared exec/PTY multiplexing, two-round keyboard-interactive MFA, and SSH user-certificate auth.
 - CLI smoke: PPK generate/inspect/convert (Ed25519/ECDSA/RSA), `ssh-keygen` fingerprint match for OpenSSH exports, raw TCP echo via `tether ssh --protocol raw`, DNS lookup.
 - UI render verification: Rune headless `--snap` captures inspected at 1440x900 under Windows for the clean welcome workspace, Settings variants, Keys & Agent, local SFTP dual pane, Tunnels & diagnostics, palette, profile, quick connect and the Obsidian, Midnight Teal, Warm Charcoal and Light themes.

@@ -641,6 +641,42 @@ fn private_blobs(key: &PrivateKey) -> Result<(String, Vec<u8>, Vec<u8>), String>
     }
 }
 
+/// Write private key material to `path` so that only the current user can read it.
+///
+/// On Unix the file is created with mode `0600` from the start, so the key is never
+/// readable by other users, even briefly. When `overwrite` is false an existing file
+/// is left untouched and an `AlreadyExists` error is returned, so generating a key can
+/// never silently replace one that is already in use.
+pub fn write_private_file(
+    path: &std::path::Path,
+    data: &[u8],
+    overwrite: bool,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if overwrite {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    // `mode` only applies when the file is created; tighten an existing file too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(data)?;
+    file.flush()?;
+    Ok(())
+}
+
 pub fn save_ppk(key: &PrivateKey, options: &PpkSaveOptions) -> Result<String, String> {
     if options.version != 2 && options.version != 3 {
         return Err("PPK version must be 2 or 3".into());
