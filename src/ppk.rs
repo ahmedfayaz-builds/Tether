@@ -340,22 +340,22 @@ fn compute_mac(version: u8, key: &[u8], input: &[u8]) -> Vec<u8> {
     }
 }
 
-fn pkcs_unpad_putty(blob: &[u8], block: usize) -> Result<Vec<u8>, String> {
+/// Every way `blob` could be a PuTTY-padded private blob: unpadded (already block
+/// aligned) first, then each padding length whose bytes match.
+fn putty_unpad_candidates(blob: &[u8], block: usize) -> Result<Vec<&[u8]>, String> {
     use sha1::Digest;
-    if block <= 1 {
-        return Ok(blob.to_vec());
-    }
     if blob.is_empty() || blob.len() % block != 0 {
         return Err("private blob is not block aligned".into());
     }
+    let mut out = vec![blob];
     for pad in 1..block.min(blob.len()) {
         let plain_len = blob.len() - pad;
         let digest = Sha1::digest(&blob[..plain_len]);
         if digest[..pad] == blob[plain_len..] {
-            return Ok(blob[..plain_len].to_vec());
+            out.push(&blob[..plain_len]);
         }
     }
-    Ok(blob.to_vec())
+    Ok(out)
 }
 
 fn pad_putty(blob: &[u8], block: usize) -> Vec<u8> {
@@ -552,6 +552,13 @@ impl PpkFile {
         if self.mac.len() != expected_mac_len {
             return Err("unexpected Private-MAC length".into());
         }
+        // PuTTY computes the MAC over the *decrypted* private blob, padding included
+        // (sshpubk.c), so decrypt before checking it.
+        let decrypted = match self.encryption.as_str() {
+            "none" => encrypted,
+            "aes256-cbc" => decrypt_cbc(&cipher_key, &iv, &encrypted)?,
+            other => return Err(format!("unsupported PPK encryption: {other}")),
+        };
         let mac = compute_mac(
             self.version,
             &mac_key,
@@ -560,22 +567,27 @@ impl PpkFile {
                 &self.encryption,
                 &self.comment,
                 &self.public_blob,
-                &encrypted,
+                &decrypted,
             ),
         );
         if !ct_eq(&mac, &self.mac) {
             return Err("PPK MAC mismatch (wrong passphrase or corrupt file)".into());
         }
 
-        let plain = match self.encryption.as_str() {
-            "none" => encrypted,
-            "aes256-cbc" => {
-                let decrypted = decrypt_cbc(&cipher_key, &iv, &encrypted)?;
-                pkcs_unpad_putty(&decrypted, 16)?
+        if self.encryption == "none" {
+            return key_parts_from_blobs(&self.comment, &self.public_blob, &decrypted);
+        }
+        // The padding is 0..15 bytes taken from SHA-1 of the unpadded blob, so a shorter
+        // padding can match by chance. Try every length that fits and keep the first one
+        // whose fields parse exactly.
+        let mut last_err = String::from("private blob is not block aligned");
+        for plain in putty_unpad_candidates(&decrypted, 16)? {
+            match key_parts_from_blobs(&self.comment, &self.public_blob, plain) {
+                Ok(key) => return Ok(key),
+                Err(err) => last_err = err,
             }
-            other => return Err(format!("unsupported PPK encryption: {other}")),
-        };
-        key_parts_from_blobs(&self.comment, &self.public_blob, &plain)
+        }
+        Err(last_err)
     }
 
     pub fn load(text: &str, passphrase: Option<&str>) -> Result<PpkKey, String> {
@@ -685,8 +697,11 @@ pub fn save_ppk(key: &PrivateKey, options: &PpkSaveOptions) -> Result<String, St
     let comment = key.comment().to_string();
     let passphrase = options.passphrase.as_deref().filter(|p| !p.is_empty());
 
+    // The MAC covers the plaintext private blob (padded when encrypted), as in PuTTY.
+    let mut mac_blob = private_blob.clone();
     let (encryption, encrypted_blob, mac_key, argon2) = if let Some(pass) = passphrase {
         let padded = pad_putty(&private_blob, 16);
+        mac_blob = padded.clone();
         if options.version == 2 {
             let (k, iv, mk) = derive_v2(pass);
             (
@@ -733,7 +748,7 @@ pub fn save_ppk(key: &PrivateKey, options: &PpkSaveOptions) -> Result<String, St
             &encryption,
             &comment,
             &public_blob,
-            &encrypted_blob,
+            &mac_blob,
         ),
     );
 
@@ -813,9 +828,11 @@ pub fn generate_key(algorithm: &str, bits: usize, comment: &str) -> Result<Priva
         | "nistp384"
         | "nistp521" => {
             let lowered = algorithm.to_ascii_lowercase();
-            let curve = if lowered.contains("384") {
+            // A curve named in the algorithm wins; otherwise `-b 384`/`-b 521` pick it,
+            // like ssh-keygen and PuTTYgen. Any other size means P-256.
+            let curve = if lowered.contains("384") || (lowered == "ecdsa" && bits == 384) {
                 EcdsaCurve::NistP384
-            } else if lowered.contains("521") {
+            } else if lowered.contains("521") || (lowered == "ecdsa" && bits == 521) {
                 EcdsaCurve::NistP521
             } else {
                 EcdsaCurve::NistP256
@@ -862,6 +879,79 @@ pub fn save_openssh_text(key: &PrivateKey, passphrase: Option<&str>) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Throwaway keys generated by PuTTYgen 0.81 with passphrase "test", used only to
+    // check that real PuTTY files load (the MAC covers the decrypted private blob).
+    const PUTTYGEN_V3_ED25519: &str = r#"PuTTY-User-Key-File-3: ssh-ed25519
+Encryption: aes256-cbc
+Comment: fixture
+Public-Lines: 2
+AAAAC3NzaC1lZDI1NTE5AAAAIKxMV0F2U84MAj0ZIEQ45906Ymu+Q/ySbR6IqdEE
++auD
+Key-Derivation: Argon2id
+Argon2-Memory: 8192
+Argon2-Passes: 34
+Argon2-Parallelism: 1
+Argon2-Salt: 4ae944becd1cdc56d3c5183e64baad04
+Private-Lines: 1
+HAhBqSHxaeLDlGtiOAcfmVk+OG9C5JXt0qobQzqiLg6A+KwJgVEDJFkwG4UCen/t
+Private-MAC: a4ad48ce89d8b2427ddeadd77c58afcd965991fe3e1a5b3f04c4427f352c7d56"#;
+    const PUTTYGEN_V2_ED25519: &str = r#"PuTTY-User-Key-File-2: ssh-ed25519
+Encryption: aes256-cbc
+Comment: fixture
+Public-Lines: 2
+AAAAC3NzaC1lZDI1NTE5AAAAIKRjMuF98NkjTg2SeNuaaScJx3S2aqk+I4lJVQIU
+ip7f
+Private-Lines: 1
+rFmLZCmrFHj0T7pQZSL7JjjxFMtqaCr9GfCN6sq0sqpnF+ABD1jgFOEOEyDERxGR
+Private-MAC: 7e72152bfa4c157baeb8044d4a8e94eba51732f9"#;
+
+    #[test]
+    fn loads_encrypted_keys_written_by_puttygen() {
+        for (text, fingerprint) in [
+            (PUTTYGEN_V3_ED25519, "SHA256:dz3HcKxKyYb2XCw/9bvrEfqvAlT+eGlg/SIggO5Lzog"),
+            (PUTTYGEN_V2_ED25519, "SHA256:MxHwgcKQBxDD0002Inj0L5AAAM2q8zfkqglpRq4lrCY"),
+        ] {
+            let ppk = PpkFile::parse(text).unwrap();
+            let key = ppk.decrypt("test").unwrap();
+            assert_eq!(key.comment(), "fixture");
+            assert_eq!(
+                key.public_key().fingerprint(HashAlg::Sha256).to_string(),
+                fingerprint
+            );
+            assert!(ppk.decrypt("wrong").is_err());
+        }
+    }
+
+    #[test]
+    fn ecdsa_bits_choose_the_curve() {
+        for (bits, alg) in [
+            (0, "ecdsa-sha2-nistp256"),
+            (256, "ecdsa-sha2-nistp256"),
+            (2048, "ecdsa-sha2-nistp256"),
+            (384, "ecdsa-sha2-nistp384"),
+            (521, "ecdsa-sha2-nistp521"),
+        ] {
+            let key = generate_key("ecdsa", bits, "c").unwrap();
+            assert_eq!(key.algorithm().as_str(), alg, "bits {bits}");
+        }
+        let key = generate_key("nistp384", 256, "c").unwrap();
+        assert_eq!(key.algorithm().as_str(), "ecdsa-sha2-nistp384");
+    }
+
+    #[test]
+    fn unpad_tries_every_matching_padding_length() {
+        use sha1::Digest;
+        // A 15-byte blob padded with one SHA-1 byte, then a decoy where a shorter
+        // padding also matches: both candidates must be offered.
+        let body = [7u8; 15];
+        let mut padded = body.to_vec();
+        padded.push(Sha1::digest(body)[0]);
+        let candidates = putty_unpad_candidates(&padded, 16).unwrap();
+        assert!(candidates.contains(&&body[..]));
+        assert!(candidates.contains(&&padded[..]));
+        assert!(putty_unpad_candidates(&padded[..15], 16).is_err());
+    }
 
     fn ed_key() -> PrivateKey {
         generate_key("ed25519", 0, "tether-test").unwrap()

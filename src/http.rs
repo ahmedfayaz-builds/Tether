@@ -215,7 +215,16 @@ async fn handle_inner(stream: &mut TcpStream, root: Arc<PathBuf>) -> Result<()> 
     if canonical.is_dir() {
         let index = canonical.join("index.html");
         if index.is_file() {
-            return serve_file(stream, &index, head_only).await;
+            // index.html may itself be a link that points outside the served folder.
+            match tokio::fs::canonicalize(&index).await {
+                Ok(real) if real.starts_with(root.as_ref()) => {
+                    return serve_file(stream, &real, head_only).await;
+                }
+                _ => {
+                    send_response(stream, 403, "text/plain", b"forbidden", head_only).await?;
+                    return Ok(());
+                }
+            }
         }
         let display = candidate
             .strip_prefix(root.as_ref())
@@ -343,6 +352,27 @@ mod tests {
 
         let traversal = request(addr, "GET /%2e%2e/secret.txt HTTP/1.1\r\nHost: x\r\n\r\n").await;
         assert!(traversal.starts_with("HTTP/1.1 403 Forbidden"));
+
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn index_link_pointing_outside_root_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        tokio::fs::write(&secret, b"top secret").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&secret, dir.path().join("index.html")).unwrap();
+        let server = HttpServer::bind("127.0.0.1:0", dir.path()).await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let task = tokio::spawn(async move { server.serve(stop_rx).await });
+
+        let root = request(addr, "GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(root.starts_with("HTTP/1.1 403 Forbidden"), "{root}");
+        assert!(!root.contains("top secret"));
 
         let _ = stop_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;

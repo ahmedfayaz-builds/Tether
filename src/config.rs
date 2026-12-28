@@ -618,6 +618,21 @@ pub fn profile_from_quick(q: QuickConnect) -> SessionProfile {
     p
 }
 
+/// Expand the path forms OpenSSH accepts in IdentityFile/CertificateFile:
+/// a leading `~`, `%d` (home folder) and `%h` (host name).
+fn expand_ssh_path(value: &str, host_name: Option<&str>) -> PathBuf {
+    let home = dirs::home_dir().unwrap_or_default();
+    let home = home.to_string_lossy();
+    let value = if value == "~" {
+        home.to_string()
+    } else if let Some(rest) = value.strip_prefix("~/").or_else(|| value.strip_prefix("~\\")) {
+        std::path::Path::new(&*home).join(rest).to_string_lossy().into_owned()
+    } else {
+        value.to_string()
+    };
+    PathBuf::from(value.replace("%d", &home).replace("%h", host_name.unwrap_or("")))
+}
+
 pub fn import_openssh_config(text: &str) -> Vec<SessionProfile> {
     #[derive(Default)]
     struct Block {
@@ -694,20 +709,10 @@ pub fn import_openssh_config(text: &str) -> Vec<SessionProfile> {
             "user" => block.user = Some(value),
             "port" => block.port = value.parse().ok(),
             "certificatefile" => {
-                let expanded = value.replace(
-                    "%d",
-                    &dirs::home_dir().unwrap_or_default().to_string_lossy(),
-                );
-                let expanded = expanded.replace("%h", block.host_name.as_deref().unwrap_or(""));
-                block.certificate = Some(PathBuf::from(expanded));
+                block.certificate = Some(expand_ssh_path(&value, block.host_name.as_deref()));
             }
             "identityfile" => {
-                let expanded = value.replace(
-                    "%d",
-                    &dirs::home_dir().unwrap_or_default().to_string_lossy(),
-                );
-                let expanded = expanded.replace("%h", block.host_name.as_deref().unwrap_or(""));
-                block.identity = Some(PathBuf::from(expanded));
+                block.identity = Some(expand_ssh_path(&value, block.host_name.as_deref()));
             }
             "proxyjump" => {
                 if value.to_ascii_lowercase() != "none" {
@@ -989,6 +994,10 @@ Host *
         assert_eq!(sessions[0].port, 2200);
         assert_eq!(sessions[0].username, "deploy");
         assert_eq!(sessions[0].proxy_jump.as_deref(), Some("bastion"));
+        // `~` is expanded so the key can actually be opened later.
+        let key = sessions[0].key_path.as_ref().unwrap();
+        assert!(!key.to_string_lossy().starts_with('~'), "{}", key.display());
+        assert!(key.ends_with(std::path::Path::new(".ssh").join("id_prod")));
         let exported = export_openssh_config(&sessions);
         assert!(exported.contains("Host prod"));
         let again = import_openssh_config(&exported);

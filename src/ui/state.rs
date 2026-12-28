@@ -163,6 +163,9 @@ pub struct Session {
     pub line_height: String,
     pub inherit_theme: bool,
     pub baud: u32,
+    /// The profile this session was loaded from, so saving keeps the settings the GUI
+    /// doesn't edit (strict host keys, keepalive, size, raw/rlogin protocol, ...).
+    pub base: Option<SessionProfile>,
 }
 
 impl Default for Session {
@@ -193,6 +196,7 @@ impl Default for Session {
             line_height: "1.35".into(),
             inherit_theme: true,
             baud: 9600,
+            base: None,
         }
     }
 }
@@ -217,15 +221,22 @@ impl Session {
             "None" => ConfigAuth::None,
             _ => ConfigAuth::Password,
         };
+        let base = self.base.as_ref();
+        let protocol = match (self.protocol, base.map(|b| b.protocol)) {
+            (Protocol::Serial, _) => crate::config::Protocol::Serial,
+            (Protocol::Local, _) => crate::config::Protocol::Local,
+            // The GUI shows Rlogin as Telnet and Raw as SSH; keep the saved protocol.
+            (Protocol::Telnet, Some(crate::config::Protocol::Rlogin)) => {
+                crate::config::Protocol::Rlogin
+            }
+            (Protocol::Telnet, _) => crate::config::Protocol::Telnet,
+            (_, Some(crate::config::Protocol::Raw)) => crate::config::Protocol::Raw,
+            _ => crate::config::Protocol::Ssh,
+        };
         SessionProfile {
             name: self.name.clone(),
             folder: self.folder.clone(),
-            protocol: match self.protocol {
-                Protocol::Serial => crate::config::Protocol::Serial,
-                Protocol::Local => crate::config::Protocol::Local,
-                Protocol::Telnet => crate::config::Protocol::Telnet,
-                _ => crate::config::Protocol::Ssh,
-            },
+            protocol,
             host: if self.protocol == Protocol::Serial {
                 String::new()
             } else {
@@ -241,11 +252,11 @@ impl Session {
             password_ref: (!self.password_ref.trim().is_empty())
                 .then(|| self.password_ref.trim().to_string()),
             terminal_type: self.terminal_type.clone(),
-            cols: 100,
-            rows: 30,
+            cols: base.map_or(100, |b| b.cols),
+            rows: base.map_or(30, |b| b.rows),
             font_size: self.font_size as f32,
             compression: self.compression,
-            keepalive_secs: 30,
+            keepalive_secs: base.map_or(30, |b| b.keepalive_secs),
             agent_forward: self.agent_forward,
             x11_forward: self.x11_forward,
             proxy_jump: (!self.proxy_jump.trim().is_empty())
@@ -256,8 +267,8 @@ impl Session {
                 .then(|| self.startup_command.trim().to_string()),
             serial_port: (self.protocol == Protocol::Serial).then(|| self.host.clone()),
             baud: self.baud,
-            sftp_follow: true,
-            strict_host_key: false,
+            sftp_follow: base.map_or(true, |b| b.sftp_follow),
+            strict_host_key: base.is_some_and(|b| b.strict_host_key),
         }
     }
 
@@ -317,6 +328,7 @@ impl Session {
             line_height: "1.35".into(),
             inherit_theme: true,
             baud: p.baud,
+            base: Some(p.clone()),
         }
     }
 }
@@ -1274,8 +1286,19 @@ impl App {
 
     pub fn load() -> Self {
         let store = ConfigStore::default_store();
-        let saved = store.load().unwrap_or_default();
-        let mut app = Self::from_config(Some(store), saved);
+        let mut app = match store.load() {
+            Ok(saved) => Self::from_config(Some(store), saved),
+            Err(err) => {
+                // Start without a store so nothing overwrites the unreadable file and
+                // wipes the saved hosts, tunnels and snippets in it.
+                let mut app = Self::from_config(None, AppConfig::default());
+                app.toast(
+                    format!("Could not read your saved hosts ({err:#}). Changes won't be saved until the file is fixed."),
+                    ToastTone::Error,
+                );
+                app
+            }
+        };
         if let Ok(preview) = std::env::var("TETHER_UI_PREVIEW") {
             app.apply_preview(&preview);
         }
@@ -1671,6 +1694,7 @@ impl App {
         self.sftp_remote_error = None;
         let event_tx = self.event_tx.clone();
         let waker = self.waker.clone();
+        let opts = self.connect_options_for(&profile);
         std::thread::spawn(move || {
             let result = (|| -> Result<(String, Vec<SftpEntry>), String> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1678,7 +1702,6 @@ impl App {
                     .build()
                     .map_err(|e| e.to_string())?;
                 runtime.block_on(async move {
-                    let opts = worker_connect_options();
                     let client = SftpClient::connect(&profile, &opts)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -1747,6 +1770,7 @@ impl App {
         };
         let event_tx = self.event_tx.clone();
         let waker = self.waker.clone();
+        let opts = self.connect_options_for(&profile);
         std::thread::spawn(move || {
             let result = (|| -> Result<(), String> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1754,7 +1778,6 @@ impl App {
                     .build()
                     .map_err(|e| e.to_string())?;
                 runtime.block_on(async move {
-                    let opts = worker_connect_options();
                     let client = SftpClient::connect(&profile, &opts)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -1881,6 +1904,9 @@ impl App {
 
     fn connect_options_for(&self, profile: &SessionProfile) -> ConnectOptions {
         let mut opts = worker_connect_options();
+        if profile.strict_host_key || self.saved.settings.strict_host_keys {
+            opts.host_key_mode = HostKeyMode::Strict;
+        }
         opts.password = self.resolve_password(profile);
         let event_tx = self.event_tx.clone();
         let waker = self.waker.clone();
@@ -2586,6 +2612,7 @@ impl App {
         }
         self.tunnel_stops.insert(id, stop_tx);
         self.toast(format!("Starting forward {}", row.name), ToastTone::Info);
+        let opts = self.connect_options_for(&profile);
         std::thread::spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -2594,7 +2621,6 @@ impl App {
                 return;
             };
             runtime.block_on(async move {
-                let opts = worker_connect_options();
                 let result =
                     ssh::run_tunnel(&profile, &opts, &tunnel_profile, sink.clone(), stop_rx).await;
                 if let Err(err) = result {
@@ -3194,6 +3220,12 @@ impl App {
             existing.font_size = font_size;
             existing.line_height = form.line_height.text.trim().to_string();
             existing.inherit_theme = form.inherit_theme;
+            if existing.protocol != form.protocol {
+                // An explicit protocol change replaces a saved Raw/Rlogin protocol too.
+                if let Some(base) = existing.base.as_mut() {
+                    base.protocol = crate::config::Protocol::Ssh;
+                }
+            }
             existing.protocol = form.protocol;
             if !self.expanded.contains(&existing.folder) {
                 self.expanded.push(existing.folder.clone());
@@ -3229,6 +3261,7 @@ impl App {
                 line_height: form.line_height.text.trim().to_string(),
                 inherit_theme: form.inherit_theme,
                 baud,
+                base: None,
             };
             if !self.expanded.contains(&session.folder) {
                 self.expanded.push(session.folder.clone());
@@ -4111,6 +4144,66 @@ mod tests {
         assert_eq!(app.theme, ThemeKind::Light);
         app.apply_preview("charcoal");
         assert_eq!(app.theme, ThemeKind::Charcoal);
+    }
+
+    #[test]
+    fn persist_keeps_profile_settings_the_gui_does_not_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore {
+            path: dir.path().join("sessions.toml"),
+        };
+        let mut cfg = AppConfig::default();
+        cfg.sessions.push(SessionProfile {
+            name: "raw-box".into(),
+            protocol: crate::config::Protocol::Raw,
+            host: "192.0.2.20".into(),
+            port: 7000,
+            keepalive_secs: 90,
+            cols: 132,
+            rows: 50,
+            strict_host_key: true,
+            sftp_follow: false,
+            ..Default::default()
+        });
+        cfg.sessions.push(SessionProfile {
+            name: "old-box".into(),
+            protocol: crate::config::Protocol::Rlogin,
+            host: "192.0.2.21".into(),
+            port: 513,
+            ..Default::default()
+        });
+        store.save(&cfg).unwrap();
+        let mut app = App::from_config(Some(store.clone()), store.load().unwrap());
+        // Any GUI change saves the whole file.
+        app.set_theme(ThemeKind::Light);
+        let reloaded = store.load().unwrap();
+        let raw = reloaded.find_session("raw-box").unwrap();
+        assert_eq!(raw.protocol, crate::config::Protocol::Raw);
+        assert_eq!(raw.keepalive_secs, 90);
+        assert_eq!((raw.cols, raw.rows), (132, 50));
+        assert!(raw.strict_host_key);
+        assert!(!raw.sftp_follow);
+        let old = reloaded.find_session("old-box").unwrap();
+        assert_eq!(old.protocol, crate::config::Protocol::Rlogin);
+    }
+
+    #[test]
+    fn strict_profiles_connect_in_strict_host_key_mode() {
+        let app = App::default();
+        let mut profile = SessionProfile {
+            name: "strict".into(),
+            host: "192.0.2.30".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            app.connect_options_for(&profile).host_key_mode,
+            HostKeyMode::TrustOnFirstUse
+        ));
+        profile.strict_host_key = true;
+        assert!(matches!(
+            app.connect_options_for(&profile).host_key_mode,
+            HostKeyMode::Strict
+        ));
     }
 
     #[test]

@@ -189,6 +189,44 @@ impl AsyncWrite for CommandStream {
     }
 }
 
+/// Expand OpenSSH ProxyCommand tokens: `%h` host, `%p` port, `%r` remote user, `%%`.
+/// The host and user are refused if they contain characters a shell would interpret,
+/// so a hostile host name cannot run commands (as in OpenSSH's CVE-2023-51385 fix).
+fn expand_proxy_command(command: &str, host: &str, port: u16, user: &str) -> Result<String> {
+    fn shell_safe(value: &str) -> bool {
+        value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']' | '@'))
+    }
+    let mut out = String::with_capacity(command.len());
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('h') => {
+                if !shell_safe(host) {
+                    bail!("refusing to put host name {host:?} into ProxyCommand");
+                }
+                out.push_str(host);
+            }
+            Some('p') => out.push_str(&port.to_string()),
+            Some('r') => {
+                if !shell_safe(user) {
+                    bail!("refusing to put user name {user:?} into ProxyCommand");
+                }
+                out.push_str(user);
+            }
+            Some('%') => out.push('%'),
+            Some(other) => bail!("unsupported ProxyCommand token %{other} (use %h, %p, %r or %%)"),
+            None => bail!("ProxyCommand ends with a lone %"),
+        }
+    }
+    Ok(out)
+}
+
 fn spawn_proxy_command(command: &str) -> Result<CommandStream> {
     let mut process = if cfg!(windows) {
         let mut c = ProcessCommand::new("cmd");
@@ -262,6 +300,41 @@ fn host_key_status_for_openssh(
     }
 }
 
+/// Why a host key that is not an exact match is refused, in words for the user.
+fn host_key_refusal(
+    status: &HostKeyStatus,
+    field: &str,
+    known_hosts: &Path,
+    key_type: &str,
+    display_fp: &str,
+) -> String {
+    let file = known_hosts.display();
+    match status {
+        HostKeyStatus::Mismatch { expected, line } => format!(
+            "HOST KEY CHANGED for {field} at {file}:{}. Expected {}. Got {display_fp}",
+            line.unwrap_or(0),
+            expected.join(" | ")
+        ),
+        HostKeyStatus::OtherKeyTypes { known, line } => format!(
+            "{field} offered a {key_type} host key ({display_fp}), but {file}:{} only records other key types ({}). \
+             This can mean someone is intercepting the connection. Check the fingerprint with the server's owner, \
+             then add it to {file} or pin it explicitly",
+            line.unwrap_or(0),
+            known
+                .iter()
+                .map(|k| k.split_whitespace().next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        HostKeyStatus::Revoked { line } => format!(
+            "host key {display_fp} for {field} is marked @revoked in {file}:{line}; refusing to connect"
+        ),
+        HostKeyStatus::Match { .. } | HostKeyStatus::Unknown => {
+            format!("unexpected host key state for {field}")
+        }
+    }
+}
+
 impl client::Handler for ClientHandler {
     type Error = anyhow::Error;
 
@@ -305,13 +378,8 @@ impl client::Handler for ClientHandler {
                         *self.host_key_error.lock().unwrap() = Some(msg.clone());
                         Err(anyhow!(msg))
                     }
-                    HostKeyStatus::Mismatch { expected, line } => {
-                        let msg = format!(
-                            "HOST KEY CHANGED for {field} at {}:{}. Expected {}. Got {display_fp}",
-                            self.known_hosts.display(),
-                            line.unwrap_or(0),
-                            expected.join(" | ")
-                        );
+                    other => {
+                        let msg = host_key_refusal(&other, &field, &self.known_hosts, key_type, &display_fp);
                         *self.host_key_error.lock().unwrap() = Some(msg.clone());
                         Err(anyhow!(msg))
                     }
@@ -328,13 +396,8 @@ impl client::Handler for ClientHandler {
                             })?;
                         Ok(true)
                     }
-                    HostKeyStatus::Mismatch { expected, line } => {
-                        let msg = format!(
-                            "HOST KEY CHANGED for {field} at {}:{}. Expected {}. Got {display_fp}",
-                            self.known_hosts.display(),
-                            line.unwrap_or(0),
-                            expected.join(" | ")
-                        );
+                    other => {
+                        let msg = host_key_refusal(&other, &field, &self.known_hosts, key_type, &display_fp);
                         *self.host_key_error.lock().unwrap() = Some(msg.clone());
                         Err(anyhow!(msg))
                     }
@@ -534,7 +597,8 @@ async fn connect_authenticated(
         .filter(|s| !s.is_empty());
     let hops = parse_proxy_hops(profile.proxy_jump.as_deref());
     let result = if let Some(command) = proxy_command {
-        let stream = spawn_proxy_command(command)?;
+        let command = expand_proxy_command(command, &profile.host, profile.port, &profile.username)?;
+        let stream = spawn_proxy_command(&command)?;
         client::connect_stream(Arc::new(config), stream, handler.clone()).await
     } else if let Some(last_hop) = hops.last() {
         let (hop_user, hop_host, hop_port) = parse_jump_hop(last_hop, &profile.username, 22);
@@ -1711,6 +1775,15 @@ fn scp_mode_bits(meta: &std::fs::Metadata, dir: bool) -> u32 {
 }
 
 fn scp_safe_name(name: &str) -> Result<()> {
+    if !is_safe_remote_name(name) {
+        bail!("unsafe SCP filename: {name:?}");
+    }
+    Ok(())
+}
+
+/// True when a file name sent by the server is a single plain path component, so
+/// joining it onto a local folder cannot escape that folder.
+fn is_safe_remote_name(name: &str) -> bool {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -1718,9 +1791,26 @@ fn scp_safe_name(name: &str) -> Result<()> {
         || name.contains('\\')
         || name.chars().any(|c| c.is_control())
     {
-        bail!("unsafe SCP filename: {name:?}");
+        return false;
     }
-    Ok(())
+    // On Windows "C:x" or "C:" replaces the whole path when joined.
+    if cfg!(windows) && name.contains(':') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+/// `dir.join(name)` for a file name chosen by the remote side, refusing names that
+/// would land outside `dir`.
+pub(crate) fn safe_local_child(dir: &Path, name: &str) -> Result<PathBuf> {
+    if !is_safe_remote_name(name) {
+        bail!("refusing unsafe file name from server: {name:?}");
+    }
+    Ok(dir.join(name))
 }
 
 #[cfg(unix)]
@@ -2162,6 +2252,11 @@ impl SftpClient {
             .await
             .map_err(|e| anyhow!("list {path}: {e}"))?;
         for entry in rd {
+            // Servers list "." and ".." too; callers never want them (recursing into
+            // them would loop forever or climb out of the target folder).
+            if matches!(entry.file_name().as_str(), "." | "..") {
+                continue;
+            }
             let meta = entry.metadata();
             entries.push(SftpEntry {
                 name: entry.file_name(),
@@ -2271,7 +2366,8 @@ impl SftpClient {
         tokio::fs::create_dir_all(local).await?;
         let mut total = 0u64;
         for e in entries {
-            let dest = local.join(&e.name);
+            // Names come from the server: never let one point outside `local`.
+            let dest = safe_local_child(local, &e.name)?;
             let child_remote = join_remote(remote, &e.name);
             if e.is_dir {
                 total += Box::pin(self.download_recursive(&child_remote, &dest)).await?;
@@ -2492,6 +2588,42 @@ mod tests {
         );
         assert!(scp_safe_name("..").is_err());
         assert!(scp_safe_name("a/b").is_err());
+    }
+
+    #[test]
+    fn proxy_command_tokens_expand() {
+        assert_eq!(
+            expand_proxy_command("ssh -W %h:%p jump", "db.internal", 2222, "ops").unwrap(),
+            "ssh -W db.internal:2222 jump"
+        );
+        assert_eq!(
+            expand_proxy_command("nc -X 5 -x proxy:1080 %h %p # %r 100%%", "10.0.0.5", 22, "me")
+                .unwrap(),
+            "nc -X 5 -x proxy:1080 10.0.0.5 22 # me 100%"
+        );
+        assert!(expand_proxy_command("ssh -W %h:%p jump", "a;rm -rf ~", 22, "ops").is_err());
+        assert!(expand_proxy_command("ssh -W %h:%p -l %r j", "ok", 22, "$(id)").is_err());
+        assert!(expand_proxy_command("bad %x", "ok", 22, "u").is_err());
+    }
+
+    #[test]
+    fn server_file_names_cannot_escape_the_target_folder() {
+        let dir = Path::new("downloads");
+        assert_eq!(
+            safe_local_child(dir, "report.txt").unwrap(),
+            dir.join("report.txt")
+        );
+        for bad in [
+            "", ".", "..", "../x", "a/b", "a\\b", "/etc/passwd", "x\ny",
+        ] {
+            assert!(safe_local_child(dir, bad).is_err(), "{bad:?} should be refused");
+        }
+        if cfg!(windows) {
+            assert!(safe_local_child(dir, "C:evil.exe").is_err());
+        } else {
+            // A colon is an ordinary character in Unix file names.
+            assert!(safe_local_child(dir, "10:00.log").is_ok());
+        }
     }
     #[tokio::test]
     async fn local_shell_runs_command() {
