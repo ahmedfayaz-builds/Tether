@@ -4,6 +4,9 @@ use crate::ui::state::App;
 use crate::ui::theme::{self};
 use rune::{col, el, row, text, text_input, Align, Color, Cursor, El, ScrollSpec};
 
+/// Most results the palette draws; keyboard selection stays within these.
+pub const PALETTE_MAX_RESULTS: usize = 48;
+
 pub fn view(app: &App) -> El {
     let p = app.palette();
     let items = app.palette_items();
@@ -26,7 +29,7 @@ pub fn view(app: &App) -> El {
                 ),
         );
     }
-    for (index, item) in items.iter().take(48).enumerate() {
+    for (index, item) in items.iter().take(PALETTE_MAX_RESULTS).enumerate() {
         let selected = index == app.palette_selected.min(count.saturating_sub(1));
         let action = item.action.clone();
         let group_color = if selected { p.accent } else { p.muted };
@@ -172,6 +175,8 @@ pub fn view(app: &App) -> El {
         )
         .child(search)
         .child(
+            // The results list itself scrolls inside the panel, so long lists stay
+            // between the search box and the footer instead of spilling out below.
             col()
                 .key("palette-results")
                 .w_full()
@@ -179,15 +184,10 @@ pub fn view(app: &App) -> El {
                 .min_h(0.0)
                 .px(8.0)
                 .py(8.0)
-                .child(
-                    col()
-                        .w_full()
-                        .min_h(0.0)
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
-                        .child(results),
-                ),
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(results),
         )
         .child(footer);
 

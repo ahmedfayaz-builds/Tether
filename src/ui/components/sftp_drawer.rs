@@ -44,7 +44,8 @@ fn local_breadcrumb<'a>(p: &'a crate::ui::theme::Palette, browser: &'a SftpBrows
             .radius(5.0)
             .hover_fill(p.card_hover)
             .on_press(|s: &mut App| s.sftp_local.go_root())
-            .child(text("/").font(theme::MONO_SMALL).color(p.text_secondary)),
+            // The local pane starts at the home folder, so show "~", not "/".
+            .child(text("~").font(theme::MONO_SMALL).color(p.text_secondary)),
     );
     for (index, segment) in browser.path.iter().enumerate() {
         let segment_label = segment.clone();
@@ -158,7 +159,9 @@ fn remote_breadcrumb<'a>(app: &'a App, p: &'a crate::ui::theme::Palette) -> El {
 fn local_table<'a>(app: &'a App, p: &'a crate::ui::theme::Palette) -> El {
     let entries = app.sftp_local.entries(false);
     let selected = app.sftp_local.selected.clone();
-    table(app, p, &entries, selected, false)
+    let empty_hint = (!app.sftp_local.show_hidden)
+        .then_some("Hidden files are not shown. Turn on Hidden to see them.");
+    table(app, p, &entries, selected, false, empty_hint)
 }
 
 fn table<'a>(
@@ -167,6 +170,7 @@ fn table<'a>(
     entries: &[FileEntry],
     selected: Option<String>,
     remote: bool,
+    empty_hint: Option<&str>,
 ) -> El {
     let _ = app;
     let table_header = row()
@@ -183,11 +187,24 @@ fn table<'a>(
     let mut list = col().w_full().px(8.0).py(8.0).gap(2.0);
     if entries.is_empty() {
         list = list.child(
-            col().w_full().py(24.0).center().gap(4.0).child(
-                text("This folder is empty")
+            col()
+                .w_full()
+                .py(24.0)
+                .center()
+                .gap(4.0)
+                .child(
+                    text(if empty_hint.is_some() {
+                        "No visible files here"
+                    } else {
+                        "This folder is empty"
+                    })
                     .font(theme::BODY)
                     .color(p.text_secondary),
-            ),
+                )
+                .child(match empty_hint {
+                    Some(hint) => text(hint.to_string()).font(theme::SMALL).color(p.muted),
+                    None => el().size(0.0, 0.0),
+                }),
         );
     }
     for entry in entries {
@@ -305,6 +322,16 @@ fn local_panel<'a>(app: &'a App, p: &'a crate::ui::theme::Palette) -> El {
                                 .font(theme::TINY)
                                 .color(p.muted),
                         )
+                        .child(text("Hidden").font(theme::TINY).color(p.muted))
+                        .child(
+                            switch(p, app.sftp_local.show_hidden)
+                                .key("local-show-hidden")
+                                .label("Show hidden files")
+                                .help("Show files and folders whose names start with a dot")
+                                .on_press(|s: &mut App| {
+                                    s.sftp_local.show_hidden = !s.sftp_local.show_hidden
+                                }),
+                        )
                         .child(
                             el().role("button")
                                 .label("Refresh listing")
@@ -316,6 +343,7 @@ fn local_panel<'a>(app: &'a App, p: &'a crate::ui::theme::Palette) -> El {
                                 .radius(5.0)
                                 .hover_fill(p.card_hover)
                                 .on_press(|s: &mut App| {
+                                    // The table re-reads the folder on every draw.
                                     s.toast("Listing refreshed", ToastTone::Info)
                                 })
                                 .child(glyph(&icons::REFRESH, 14.0, p.muted)),
@@ -436,6 +464,7 @@ fn remote_panel<'a>(app: &'a App, p: &'a crate::ui::theme::Palette) -> El {
                 &app.sftp_remote_entries,
                 app.sftp_remote.selected.clone(),
                 true,
+                None,
             ))
             .child(
                 col()
