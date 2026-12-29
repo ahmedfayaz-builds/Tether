@@ -80,6 +80,7 @@ fn section_nav(app: &App) -> El {
         let active = app.sidebar_section == section;
         let count = match section {
             SidebarSection::Hosts => app.sessions.len(),
+            SidebarSection::Scanner => app.netscan_hosts.len(),
             SidebarSection::Sftp => 0,
             SidebarSection::Tunnels => app.tunnels.len(),
             SidebarSection::Keys => app.agent_keys.len(),
@@ -137,6 +138,7 @@ fn section_nav(app: &App) -> El {
 fn section_body(app: &App) -> El {
     match app.sidebar_section {
         SidebarSection::Hosts => hosts_body(app),
+        SidebarSection::Scanner => scanner_body(app),
         SidebarSection::Sftp => sftp_body(app),
         SidebarSection::Tunnels => tunnels_body(app),
         SidebarSection::Keys => keys_body(app),
@@ -387,6 +389,98 @@ fn list_is_empty(app: &App) -> bool {
         .map(|folder| app.filtered_sessions(folder).len())
         .sum();
     count == 0 && !query.is_empty()
+}
+
+fn scanner_body(app: &App) -> El {
+    let p = app.palette();
+    let mut body = col().w_full().px(8.0).py(8.0).gap(6.0);
+    if app.netscan_hosts.is_empty() {
+        body = body.child(empty_panel(
+            &p,
+            &icons::RADAR,
+            "No scanned devices",
+            "Scan a subnet to discover IPs, MAC vendors, and default credentials.",
+        ));
+    } else {
+        for host in app.netscan_hosts.iter().take(12) {
+            let ip = host.ip.clone();
+            let port = if host.open_ports.contains(&22) {
+                22
+            } else if host.open_ports.contains(&23) {
+                23
+            } else {
+                22
+            };
+            body = body.child(
+                row()
+                    .key(format!("side-scan-{}", host.ip))
+                    .w_full()
+                    .px(8.0)
+                    .py(7.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(theme::RADIUS_SM)
+                    .hover_fill(p.card_hover)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut App| {
+                        s.netscan_selected_ip = Some(ip.clone());
+                        s.cred_target_host.replace_text(&ip);
+                        s.connect_discovered_host(&ip, port, None);
+                    })
+                    .child(dot(
+                        if host.open_ports.is_empty() {
+                            p.warning
+                        } else {
+                            p.success
+                        },
+                        6.0,
+                    ))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(host.ip.clone())
+                                    .font(theme::MONO_SMALL)
+                                    .color(p.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(host.vendor.clone())
+                                    .font(theme::TINY)
+                                    .color(p.muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        text(host.device_type.label())
+                            .font(theme::TINY)
+                            .color(p.muted),
+                    ),
+            );
+        }
+    }
+    body = body
+        .child(
+            super::primary_button(&p, "Open network scanner")
+                .key("sidebar-open-scanner")
+                .on_press(|s: &mut App| s.open_scanner_tab()),
+        )
+        .child(
+            super::secondary_button(&p, "Default credentials")
+                .key("sidebar-open-creds")
+                .on_press(|s: &mut App| s.open_credentials_tab()),
+        );
+    col()
+        .key("sidebar-scanner")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(body)
 }
 
 fn sftp_body(app: &App) -> El {

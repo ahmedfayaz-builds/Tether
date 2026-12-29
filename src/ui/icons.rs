@@ -220,3 +220,13 @@ svg_icon!(
     "tether-power",
     r#"<path d="M12 4v8M7.5 6.5a7 7 0 108 0" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#
 );
+svg_icon!(
+    RADAR,
+    "tether-radar",
+    r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="5" fill="none" stroke="currentColor" stroke-width="1.6" opacity="0.75"/><path d="M12 12l6.2-6.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/>"#
+);
+svg_icon!(
+    EXTERNAL_LINK,
+    "tether-external-link",
+    r#"<path d="M14 4h6v6M20 4l-9 9M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#
+);

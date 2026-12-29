@@ -54,6 +54,49 @@ pub async fn launch(kind: ExternalKind, host: &str) -> Result<String> {
     }
 }
 
+pub fn open_url_command(url: &str) -> Option<(String, Vec<String>)> {
+    let url = url.trim();
+    if url.is_empty()
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !(url.starts_with("https://") || url.starts_with("http://"))
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        Some((
+            "rundll32.exe".into(),
+            vec!["url.dll,FileProtocolHandler".into(), url.to_string()],
+        ))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(("open".into(), vec![url.to_string()]))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Some(("xdg-open".into(), vec![url.to_string()]))
+    }
+}
+
+pub async fn open_url(url: &str) -> Result<String> {
+    let url = url.trim();
+    let (program, args) =
+        open_url_command(url).ok_or_else(|| anyhow!("invalid or unsupported URL: {url}"))?;
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.spawn()
+        .map(|_| format!("Opened {url}"))
+        .map_err(|e| anyhow!("failed to open {url} via {program}: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,5 +110,17 @@ mod tests {
         assert_eq!(p, "ssh");
         assert_eq!(a, vec!["-X", "-Y", "box"]);
         assert!(command_for(ExternalKind::Vnc, "  ").is_none());
+    }
+
+    #[test]
+    fn builds_url_open_commands_and_rejects_unsafe_urls() {
+        let (prog, args) = open_url_command("https://ahmedfayaz.com").unwrap();
+        assert!(!prog.is_empty());
+        assert_eq!(args.last().map(String::as_str), Some("https://ahmedfayaz.com"));
+        assert!(open_url_command("http://example.com").is_some());
+        assert!(open_url_command("javascript:alert(1)").is_none());
+        assert!(open_url_command("https://example.com foo").is_none());
+        assert!(open_url_command("https://example.com\nbar").is_none());
+        assert!(open_url_command("   ").is_none());
     }
 }

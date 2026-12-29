@@ -193,7 +193,34 @@ fn terminal_host_line(terminal: &TerminalPane) -> String {
     }
 }
 
+fn line_color(p: &Palette, line: &str) -> Color {
+    let trimmed = line.trim_start();
+    let lowered = trimmed.to_ascii_lowercase();
+    if line.starts_with("[error]") || lowered.starts_with("error") || lowered.contains("error:") {
+        p.error
+    } else if line.starts_with("[disconnected]") || line.starts_with("Connecting to") {
+        p.muted
+    } else if line.starts_with("Opening ") || trimmed.starts_with('$') {
+        p.accent
+    } else if lowered.starts_with("warn") || lowered.starts_with("warning") {
+        p.warning
+    } else if lowered.starts_with("ok") || lowered.starts_with("success") {
+        p.success
+    } else if trimmed.starts_with('#') || trimmed.starts_with("//") {
+        p.muted
+    } else if trimmed.starts_with('+') && !trimmed.starts_with("++") {
+        p.success
+    } else if trimmed.starts_with('-') && !trimmed.starts_with("--") {
+        p.error
+    } else {
+        p.text
+    }
+}
+
 fn terminal_view<'a>(_app: &'a App, p: &'a Palette, terminal: &'a TerminalPane) -> El {
+    if terminal.show_blocks {
+        return blocks_view(p, terminal);
+    }
     let lines = terminal.lines();
     let style = TextStyle::new(terminal.font_size.max(10) as f32, 400.0).mono();
     let mut body = col().w_full().px(16.0).py(16.0).gap(2.0);
@@ -202,30 +229,7 @@ fn terminal_view<'a>(_app: &'a App, p: &'a Palette, terminal: &'a TerminalPane) 
             body = body.child(text(" ").font(style).color(p.text));
             continue;
         }
-        let trimmed = line.trim_start();
-        let lowered = trimmed.to_ascii_lowercase();
-        let color = if line.starts_with("[error]")
-            || lowered.starts_with("error")
-            || lowered.contains("error:")
-        {
-            p.error
-        } else if line.starts_with("[disconnected]") || line.starts_with("Connecting to") {
-            p.muted
-        } else if line.starts_with("Opening ") || trimmed.starts_with('$') {
-            p.accent
-        } else if lowered.starts_with("warn") || lowered.starts_with("warning") {
-            p.warning
-        } else if lowered.starts_with("ok") || lowered.starts_with("success") {
-            p.success
-        } else if trimmed.starts_with('#') || trimmed.starts_with("//") {
-            p.muted
-        } else if trimmed.starts_with('+') && !trimmed.starts_with("++") {
-            p.success
-        } else if trimmed.starts_with('-') && !trimmed.starts_with("--") {
-            p.error
-        } else {
-            p.text
-        };
+        let color = line_color(p, line);
         body = body.child(
             text(line.clone())
                 .key(format!("term-line-{index}"))
@@ -241,6 +245,174 @@ fn terminal_view<'a>(_app: &'a App, p: &'a Palette, terminal: &'a TerminalPane) 
         .min_h(0.0)
         .scroll(ScrollSpec::stick_bottom())
         .child(body)
+}
+
+fn blocks_view<'a>(p: &'a Palette, terminal: &'a TerminalPane) -> El {
+    let style = TextStyle::new(terminal.font_size.max(10) as f32, 400.0).mono();
+    let count = terminal.command_blocks.len();
+    let selected = terminal.selected_block;
+    let header = row()
+        .key("blocks-header")
+        .w_full()
+        .px(16.0)
+        .py(10.0)
+        .items_center()
+        .justify_between()
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border_soft)
+        .child(
+            text(format!("Command blocks ({count})"))
+                .font(theme::BODY_MED)
+                .color(p.text),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    el().key("blocks-prev")
+                        .role("button")
+                        .label("Previous command block")
+                        .help("Select previous command block")
+                        .focusable(true)
+                        .focus_on_press()
+                        .cursor(Cursor::Pointer)
+                        .h(28.0)
+                        .px(10.0)
+                        .center_y()
+                        .radius(theme::RADIUS_SM)
+                        .hover_fill(p.card_hover)
+                        .on_press(|s: &mut App| s.block_prev())
+                        .child(text("Prev").font(theme::SMALL).color(p.text_secondary)),
+                )
+                .child(
+                    el().key("blocks-next")
+                        .role("button")
+                        .label("Next command block")
+                        .help("Select next command block")
+                        .focusable(true)
+                        .focus_on_press()
+                        .cursor(Cursor::Pointer)
+                        .h(28.0)
+                        .px(10.0)
+                        .center_y()
+                        .radius(theme::RADIUS_SM)
+                        .hover_fill(p.card_hover)
+                        .on_press(|s: &mut App| s.block_next())
+                        .child(text("Next").font(theme::SMALL).color(p.text_secondary)),
+                ),
+        );
+    let mut list = col().w_full().grow(1.0).px(16.0).py(12.0).gap(10.0);
+    if terminal.command_blocks.is_empty() {
+        list = list.child(
+            text("Commands sent from the command bar appear here as blocks.")
+                .font(theme::BODY)
+                .color(p.muted),
+        );
+    }
+    for (index, block) in terminal.command_blocks.iter().enumerate() {
+        let is_selected = selected == Some(index);
+        let command_copy = block.command.clone();
+        let output_copy = block.output.clone();
+        let lines = block.output_lines();
+        let (status_color, status_label) = match block.exit_code {
+            Some(0) => (p.success, "exit 0".to_string()),
+            Some(code) => (p.error, format!("exit {code}")),
+            None if block.finished => (p.muted, "done".to_string()),
+            None => (p.warning, "running".to_string()),
+        };
+        let shown = lines.len().saturating_sub(200);
+        let mut output_col = col().w_full().gap(2.0).pl(12.0).pt(8.0).pb(10.0);
+        if shown > 0 {
+            output_col = output_col.child(
+                text(format!("... {} earlier lines", shown))
+                    .font(theme::SMALL)
+                    .color(p.muted),
+            );
+        }
+        if lines.is_empty() {
+            output_col = output_col.child(
+                text(if block.finished {
+                    "(no output)"
+                } else {
+                    "(running)"
+                })
+                .font(theme::SMALL)
+                .color(p.muted),
+            );
+        }
+        for (line_index, line) in lines.iter().skip(shown).enumerate() {
+            let color = line_color(p, line);
+            output_col = output_col.child(
+                text(if line.is_empty() { " " } else { line.as_str() })
+                    .key(format!("block-{index}-line-{line_index}"))
+                    .font(style)
+                    .color(color)
+                    .w_full(),
+            );
+        }
+        let card = col()
+            .key(format!("block-{index}"))
+            .w_full()
+            .radius(theme::RADIUS_MD)
+            .fill(p.card)
+            .border(
+                if is_selected { 1.5 } else { 1.0 },
+                if is_selected { p.accent } else { p.border_soft },
+            )
+            .on_press(move |s: &mut App| s.select_block(index))
+            .child(
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .h(38.0)
+                    .items_center()
+                    .gap(8.0)
+                    .child(text("$").font(theme::MONO_MED).color(p.accent))
+                    .child(
+                        text(block.command.clone())
+                            .key(format!("block-{index}-cmd"))
+                            .font(theme::MONO_MED)
+                            .color(p.text)
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    .child(text(status_label).font(theme::TINY).color(status_color))
+                    .child(dot(status_color, 6.0))
+                    .child(
+                        icon_button(p, &icons::COPY, "Copy command", false)
+                            .key(format!("block-{index}-copy-cmd"))
+                            .on_press(move |s: &mut App, tx: &mut rune::Tx| {
+                                tx.copy(command_copy.clone());
+                                s.toast("Copied block command", ToastTone::Info);
+                            }),
+                    )
+                    .child(
+                        icon_button(p, &icons::COPY, "Copy output", false)
+                            .key(format!("block-{index}-copy-out"))
+                            .on_press(move |s: &mut App, tx: &mut rune::Tx| {
+                                tx.copy(output_copy.clone());
+                                s.toast("Copied block output", ToastTone::Info);
+                            }),
+                    ),
+            )
+            .child(el().w_full().h(1.0).fill(p.border_soft))
+            .child(output_col);
+        list = list.child(card);
+    }
+    col()
+        .key("blocks-viewport")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(header)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::stick_bottom())
+                .child(list),
+        )
 }
 
 fn quick_bar<'a>(app: &'a App, p: &'a Palette, terminal: &'a TerminalPane, broadcast: bool) -> El {
@@ -306,6 +478,49 @@ fn quick_bar<'a>(app: &'a App, p: &'a Palette, terminal: &'a TerminalPane, broad
                             p.muted
                         })
                         .truncate(),
+                ),
+        )
+        .child(
+            el().key("toggle-blocks")
+                .role("button")
+                .label("Command blocks")
+                .help("Show structured command/output blocks")
+                .focusable(true)
+                .focus_on_press()
+                .cursor(Cursor::Pointer)
+                .h(36.0)
+                .px(10.0)
+                .center_y()
+                .radius(theme::RADIUS_SM)
+                .fill(if terminal.show_blocks {
+                    p.card_hover
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(p.card_hover)
+                .on_press(|s: &mut App| s.toggle_blocks())
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(glyph(
+                            &icons::LAYERS,
+                            14.0,
+                            if terminal.show_blocks {
+                                p.accent
+                            } else {
+                                p.muted
+                            },
+                        ))
+                        .child(
+                            text("Blocks")
+                                .font(theme::BODY)
+                                .color(if terminal.show_blocks {
+                                    p.text
+                                } else {
+                                    p.muted
+                                }),
+                        ),
                 ),
         )
         .child(

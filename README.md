@@ -63,6 +63,9 @@ tether diag dns example.com
 tether diag ports example.com --ports 22,80,443,8000-8010
 tether diag ping 1.1.1.1
 tether diag wake AA:BB:CC:DD:EE:FF --target 255.255.255.255
+tether diag scan 192.168.1.0/24
+tether diag oui dc:a6:32:67:f3:68
+tether diag creds mikrotik --category router
 tether tftp --bind 127.0.0.1:69 --root .\pub
 tether http --bind 127.0.0.1:8080 --root .\pub
 
@@ -88,7 +91,7 @@ Launch `tether` (or `tether gui`). The Rune shell is built from `src/ui/`:
 - **Top bar (52px)**: terminal mark and Tether wordmark, sidebar toggle, quiet tabs with status dots in a horizontally scrollable strip, quick-connect `+`, `Ctrl K` Search trigger and Settings. SFTP, Tunnels and Keychain live in the sidebar navigation and command palette.
 - **Left sidebar (268px, collapsible)**: workspace header, icon + label navigation (Hosts, SFTP, Tunnels, Keychain, Snippets, Known hosts) with counts only when non-zero, host filter with new-host button, collapsible folder tree of saved hosts loaded from `sessions.toml`, quiet empty sidebar and section panels. Snippets can be added/removed inline and persist; Known hosts reads the real `known_hosts` file and supports remove/refresh.
 - **Clean workspace**: starts with no demo data. With no tabs open it shows a left-aligned empty state with New host, Quick connect and a quiet local-files link. Opening a saved host creates a terminal tab and connects through the real `ssh` engine (`run_session`) in a background worker; the VT output renders live in the terminal with a bottom command bar (Up/Down history), reconnect and close controls. Password sessions without a resolved vault secret prompt for a password kept in memory only. Tabs support arbitrary nested vertical/horizontal split panes, pane focus, collapse-on-close, and broadcast input to all live sessions.
-- **Views**: dual-pane SFTP tab with real local and real remote SFTP workers (breadcrumbs, upload/download/new folder/delete/retry); Keys & Agent with real Ed25519/ECDSA/RSA key generation (PPK v3/v2, encrypted or plain OpenSSH, optional passphrase, real fingerprint/file write) and live agent identity list/remove/clear; Settings (Appearance theme picker + palette swatches, Terminal, Keybindings, Security & vault with vault unlock/lock/add/remove secret manager and `password_ref` resolution, Network).
+- **Views**: dual-pane SFTP tab with real local and real remote SFTP workers (breadcrumbs, upload/download/new folder/delete/retry); Network Scanner & Default Credentials tab (subnet CIDR/range scan, local ARP/MAC OUI vendor detection, SSH banner fingerprinting, searchable factory defaults by brand/model/type, one-click connect/save); Keys & Agent with real Ed25519/ECDSA/RSA key generation (PPK v3/v2, encrypted or plain OpenSSH, optional passphrase, real fingerprint/file write) and live agent identity list/remove/clear; Settings (Appearance theme picker + palette swatches, Terminal, Keybindings, Security & vault with vault unlock/lock/add/remove secret manager and `password_ref` resolution, Network).
 - **Tunnels & diagnostics drawer**: saved forwards from `sessions.toml` with Add/Edit/Delete forward modal and live enable switches backed by `ssh::run_tunnel` workers; Diagnostics runs real TCP probes against saved SSH hosts and active forwards on a worker thread; Port scan and Wake-on-LAN quick actions.
 - **Overlays**: fuzzy command palette (`Ctrl K`) with keyboard navigation and group icons (hosts, tabs, snippets, tunnels, known hosts, external X11/RDP/VNC hooks); profile modal with General, Auth & keys, Network & tunnels (ProxyJump/ProxyCommand and profile forwards) and Appearance tabs, persisted to `sessions.toml`; quick-connect modal; tunnel-forward modal; SSH password prompt; keyboard shortcuts `Ctrl N` (new host), `Ctrl Shift N` (quick connect), `Ctrl B` (sidebar), `Ctrl ,` (settings).
 - **Icons and accessibility**: custom 24px-grid SVG icon catalog (`src/ui/icons.rs`), Rune tooltips through `help`, semantic roles/labels and a11y names on inputs/switches/buttons.
@@ -98,7 +101,7 @@ Config and vault locations:
 - Sessions: `%APPDATA%\Tether\sessions.toml` on Windows (`$XDG_CONFIG_HOME/Tether` or `~/.config/Tether` on Unix).
 - Vault: `%APPDATA%\Tether\vault.json` on Windows.
 - Override config directory with `TETHER_CONFIG_DIR`, known_hosts with `TETHER_KNOWN_HOSTS`, agent socket with `TETHER_AGENT_SOCK`.
-- Preview a state with `TETHER_UI_PREVIEW=settings|settings-terminal|settings-security|settings-keyboard|keys|sftp-tab|tunnels|palette|profile|quick|obsidian|midnight|charcoal|light`.
+- Preview a state with `TETHER_UI_PREVIEW=settings|settings-terminal|settings-security|settings-keyboard|keys|sftp-tab|scanner|credentials|tunnels|palette|profile|quick|obsidian|midnight|charcoal|light`.
 
 Headless Rune rendering (debug builds include the tooling CLI):
 
@@ -126,6 +129,8 @@ $env:TETHER_UI_PREVIEW = "settings"
 | `src/known_hosts.rs` | OpenSSH known_hosts parse, wildcard/hashed host matching, TOFU |
 | `src/vault.rs` | Encrypted credential vault (Argon2id + AES-256-GCM) |
 | `src/diag.rs` | DNS, TCP scan, ping, Wake-on-LAN magic packets |
+| `src/netscan.rs` | Subnet/IP scanner, ARP table parser, IEEE MAC OUI vendor/device lookup, SSH banner classification |
+| `src/device_creds.rs` | Searchable default device credentials catalog by brand, model, and category |
 | `src/tftp.rs` | RFC 1350 TFTP server with read/write, options and path guards |
 | `src/http.rs` | Static HTTP file server with listings and traversal guards |
 | `src/cli.rs` | Headless subcommands and SSH log writers |
@@ -140,11 +145,15 @@ cargo test --lib
 cargo test --test ssh_integration
 ```
 
-- 66 unit tests: PPK v2/v3 + RSA/Ed25519/ECDSA/DSA, MAC tamper, encrypted OpenSSH round-trip, imports, known_hosts, terminal, Telnet, vault, diagnostics + Wake-on-LAN, agent, config + ForwardAgent/ForwardX11 round-trip, X11 display/Xauthority parsing, CA host-certificate validation/mismatch, integrations hooks, keyboard-interactive prompt fill, plus Rune UI state/runtime tests for clean empty startup, preview scenes, profile persistence/reload, snippet add/run/delete, palette filtering/keyboard selection/clicking + history commands, SFTP local navigation, tunnel/agent toggles, split-tab both-worker close, quick-connect reconnect, terminal settings, real key generation to a temp file, quick connect validation, opened-session worker failure handling, theme palettes and a headless Rune runtime click test.
+- 83 unit tests: PPK v2/v3 + RSA/Ed25519/ECDSA/DSA, MAC tamper, encrypted OpenSSH round-trip, imports, known_hosts, terminal, command blocks, OSC 133/633 exit codes, parameterized workflows, text editor, NFSv3 server, embedded X11 server, Telnet, vault, diagnostics + Wake-on-LAN, agent (including Pageant named-pipe name + identity/sign round-trip and WM_COPYDATA codec), config + ForwardAgent/ForwardX11 round-trip, X11 display/Xauthority parsing, CA host-certificate validation/mismatch, integrations hooks, keyboard-interactive prompt fill, plus Rune UI state/runtime tests for clean empty startup, preview scenes, profile persistence/reload, snippet add/run/delete, palette filtering/keyboard selection/clicking + history commands, SFTP local navigation, tunnel/agent toggles, split-tab both-worker close, quick-connect reconnect, terminal settings, real key generation to a temp file, quick connect validation, opened-session worker failure handling, theme palettes and a headless Rune runtime click test.
 - 7 mock-SSH integration tests: exec + exit status, PTY stream/echo/close, local forward over `direct-tcpip`, shared-connection `-nc` direct-tcpip bridging, full shared exec/PTY multiplexing, two-round keyboard-interactive MFA, and SSH user-certificate auth.
 - CLI smoke: PPK generate/inspect/convert (Ed25519/ECDSA/RSA), `ssh-keygen` fingerprint match for OpenSSH exports, raw TCP echo via `tether ssh --protocol raw`, DNS lookup.
 - UI render verification: Rune headless `--snap` captures inspected at 1440x900 under Windows for the clean welcome workspace, Settings variants, Keys & Agent, local SFTP dual pane, Tunnels & diagnostics, palette, profile, quick connect and the Obsidian, Midnight Teal, Warm Charcoal and Light themes.
 
 ## Known gaps / not implemented
 
-See `docs/re_matrix.md` section 9 (which supersedes the baseline gap list in section 7). Highlights: Pageant Windows window protocol, live end-to-end agent-forwarding and X11 forwarding verification (requires local X server), live external SFTP/remote-forward/SOCKS verification, serial hardware tests, Warp-style command blocks and parameterized workflows, Termius/Warp cloud sync/teams/AI agents, local shell/WSL is implemented with piped stdio (no ConPTY); embedded X/RDP/VNC engines, NFS server, MobaXterm plugin ecosystem, complete Moba INI compatibility, UI import/export buttons, and vault idle auto-lock daemon. MobaXterm executable was not run; its findings are static/literal-based only.
+See `docs/re_matrix.md` section 9 (which supersedes the baseline gap list in section 7). Highlights: Pageant tray UI/auto-start, restricted pipe ACL and server-side legacy `WM_COPYDATA` window (named pipe and `WM_COPYDATA` client transport are implemented), live end-to-end agent-forwarding and X11 forwarding verification (requires local X server), live external SFTP/remote-forward/SOCKS verification, serial hardware tests, Warp-style visual chained workflows and auto-installed shell integration (parameterized snippets, command blocks and OSC 133/633 exit metadata are implemented), Termius/Warp cloud sync/teams/AI agents, local shell/WSL is implemented with piped stdio (no ConPTY); XDMCP, embedded RDP/VNC engines (minimal embedded X11 server core is implemented), NFS mountd/portmapper/GUI controls (TCP NFSv3 subset implemented), MobaXterm plugin ecosystem, complete Moba INI compatibility, UI import/export buttons, and vault idle auto-lock daemon. MobaXterm executable was not run; its findings are static/literal-based only.
+
+---
+
+Built by [ahmedfayaz.com](https://ahmedfayaz.com)

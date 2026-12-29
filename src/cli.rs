@@ -4,8 +4,10 @@ use crate::config::{
     import_putty_reg, parse_quick_connect, profile_from_quick, AuthMethod, ConfigStore, Protocol,
     SessionProfile, TunnelKind, TunnelProfile,
 };
+use crate::device_creds::{self, DeviceCategory};
 use crate::diag;
 use crate::known_hosts::KnownHosts;
+use crate::netscan;
 use crate::ppk::{self, PpkFile, PpkSaveOptions};
 use crate::ssh::{
     self, ConnectOptions, EventSink, HostKeyMode, SessionCommand, SftpClient, WorkerEvent,
@@ -45,6 +47,8 @@ pub enum Command {
     Share(ShareArgs),
     Tftp(TftpArgs),
     Http(HttpArgs),
+    Nfs(NfsArgs),
+    XServer(XServerArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -134,6 +138,24 @@ pub struct HttpArgs {
     pub bind: String,
     #[arg(long, default_value = ".", value_name = "DIR")]
     pub root: PathBuf,
+}
+
+#[derive(Args, Debug)]
+pub struct NfsArgs {
+    #[arg(long, default_value = "127.0.0.1:2049", value_name = "ADDR")]
+    pub bind: String,
+    #[arg(long, default_value = ".", value_name = "DIR")]
+    pub root: PathBuf,
+}
+
+#[derive(Args, Debug)]
+pub struct XServerArgs {
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    pub display: u32,
+    #[arg(long, value_name = "ADDR")]
+    pub bind: Option<String>,
+    #[arg(long, default_value = "1280x800", value_name = "WxH")]
+    pub size: String,
 }
 
 #[derive(Args, Debug)]
@@ -349,6 +371,14 @@ pub enum AgentSub {
         passphrase_file: Option<PathBuf>,
         #[arg(long)]
         passphrase_env: Option<String>,
+        #[arg(long, help = "Serve on PuTTY Pageant's Windows named pipe")]
+        pageant: bool,
+        #[arg(
+            long = "openssh-config",
+            value_name = "FILE",
+            help = "Write IdentityAgent line for the Pageant pipe"
+        )]
+        openssh_config: Option<PathBuf>,
     },
     List {
         #[arg(long, env = "TETHER_AGENT_SOCK", default_value = "tether-agent")]
@@ -408,6 +438,22 @@ pub enum DiagSub {
         target: Option<String>,
         #[arg(long, default_value_t = 9)]
         port: u16,
+    },
+    Scan {
+        /// CIDR subnet, IP range, or single IP (defaults to detected local /24)
+        target: Option<String>,
+        #[arg(long, default_value = "22,23,80,443,8080,8291,3389,5900")]
+        ports: String,
+        #[arg(long, default_value_t = 350)]
+        timeout_ms: u64,
+    },
+    Oui {
+        mac: String,
+    },
+    Creds {
+        query: Option<String>,
+        #[arg(long)]
+        category: Option<String>,
     },
 }
 
@@ -1024,6 +1070,63 @@ async fn cmd_http(args: HttpArgs) -> Result<i32> {
     Ok(0)
 }
 
+async fn cmd_nfs(args: NfsArgs) -> Result<i32> {
+    let server = crate::nfs::NfsServer::bind(&args.bind, &args.root).await?;
+    let addr = server.local_addr()?;
+    eprintln!(
+        "NFSv3 server listening on {addr} exporting {} (TCP only; no portmapper/mountd/LOCK/ACL)",
+        args.root.display()
+    );
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let run = server.serve(stop_rx);
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => result?,
+        _ = tokio::signal::ctrl_c() => {
+            let _ = stop_tx.send(());
+            let _ = run.await;
+        }
+    }
+    Ok(0)
+}
+
+fn parse_xserver_size(value: &str) -> Result<(u16, u16)> {
+    let (width, height) = value
+        .split_once('x')
+        .or_else(|| value.split_once('X'))
+        .ok_or_else(|| anyhow!("size must be WIDTHxHEIGHT, e.g. 1280x800"))?;
+    let width: u16 = width.trim().parse().context("parse X server width")?;
+    let height: u16 = height.trim().parse().context("parse X server height")?;
+    crate::xserver::validate_window_size(width, height)?;
+    Ok((width, height))
+}
+
+async fn cmd_xserver(args: XServerArgs) -> Result<i32> {
+    let port = crate::xserver::display_port(args.display)?;
+    let (width, height) = parse_xserver_size(&args.size)?;
+    let bind = args
+        .bind
+        .clone()
+        .unwrap_or_else(|| format!("127.0.0.1:{port}"));
+    let server = crate::xserver::X11Server::bind(&bind, args.display, width, height).await?;
+    let addr = server.local_addr()?;
+    eprintln!(
+        "Embedded X11 server listening on {addr} for DISPLAY=:{} ({}x{}); minimal core protocol subset only",
+        args.display, width, height
+    );
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let run = server.serve(stop_rx);
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => result?,
+        _ = tokio::signal::ctrl_c() => {
+            let _ = stop_tx.send(());
+            let _ = run.await;
+        }
+    }
+    Ok(0)
+}
+
 async fn cmd_share(args: ShareArgs) -> Result<i32> {
     let (profile, _store) = resolve_profile(args.target.as_deref(), &args.conn)?;
     let opts = default_connect_options(&profile, &args.conn)?;
@@ -1583,6 +1686,8 @@ async fn cmd_agent(cmd: AgentCmd) -> Result<i32> {
             keys,
             passphrase_file,
             passphrase_env,
+            pageant,
+            openssh_config,
         } => {
             let mut loaded = Vec::new();
             for path in keys {
@@ -1592,12 +1697,26 @@ async fn cmd_agent(cmd: AgentCmd) -> Result<i32> {
                     passphrase_env.as_deref(),
                 )?);
             }
-            eprintln!(
-                "Tether agent listening on {socket} ({} key(s)); set TETHER_AGENT_SOCK={socket}",
-                loaded.len()
-            );
-            eprintln!("Note: this is an OpenSSH-agent-protocol IPC endpoint, not PuTTY's Windows Pageant window protocol.");
-            agent::serve(&socket, loaded).await?;
+            if pageant {
+                let pipe = agent::pageant_pipe_name()?;
+                if let Some(path) = &openssh_config {
+                    let content = format!("IdentityAgent \"{}\"\n", pipe.replace('\\', "\\\\"));
+                    std::fs::write(path, content)
+                        .with_context(|| format!("write OpenSSH config {}", path.display()))?;
+                }
+                eprintln!(
+                    "Tether Pageant-compatible agent listening on {pipe} ({} key(s))",
+                    loaded.len()
+                );
+                agent::serve_pageant(loaded).await?;
+            } else {
+                eprintln!(
+                    "Tether agent listening on {socket} ({} key(s)); set TETHER_AGENT_SOCK={socket}",
+                    loaded.len()
+                );
+                eprintln!("Use --pageant to serve on PuTTY Pageant's Windows named pipe.");
+                agent::serve(&socket, loaded).await?;
+            }
             Ok(0)
         }
         AgentSub::List { socket } => {
@@ -1680,6 +1799,121 @@ async fn cmd_diag(cmd: DiagCmd) -> Result<i32> {
         DiagSub::Wake { mac, target, port } => {
             let packet = diag::wake_on_lan(&mac, target.as_deref(), port).await?;
             println!("sent {} byte magic packet for {mac}", packet.len());
+        }
+        DiagSub::Scan {
+            target,
+            ports,
+            timeout_ms,
+        } => {
+            let spec = target
+                .or_else(netscan::detect_local_subnet)
+                .ok_or_else(|| anyhow!("could not detect local subnet; pass a target CIDR/IP"))?;
+            let targets = netscan::parse_ip_targets(&spec)?;
+            let ports = diag::parse_ports(&ports)?;
+            eprintln!(
+                "Scanning {} host(s) across {} port(s)...",
+                targets.len(),
+                ports.len()
+            );
+            let hosts = netscan::scan_network(&targets, &ports, timeout_ms).await;
+            if hosts.is_empty() {
+                println!("No active hosts discovered in {spec}");
+            }
+            for h in hosts {
+                let mac = h.mac.as_deref().unwrap_or("-");
+                let ports_str = if h.open_ports.is_empty() {
+                    "-".to_string()
+                } else {
+                    h.open_ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                let latency = h
+                    .latency_ms
+                    .map(|ms| format!("{ms}ms"))
+                    .unwrap_or_else(|| "-".into());
+                let creds = device_creds::suggest_for_device(&h.vendor, &h.device_hint);
+                let cred_hint = creds
+                    .first()
+                    .map(|c| format!("  default={}/{}", c.username, c.password_display()))
+                    .unwrap_or_default();
+                let hint = if h.device_hint.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", h.device_hint)
+                };
+                println!(
+                    "{:<15}  {:<17}  {} [{}]{}  ports={}  rtt={}{}",
+                    h.ip,
+                    mac,
+                    h.vendor,
+                    h.device_type.label(),
+                    hint,
+                    ports_str,
+                    latency,
+                    cred_hint
+                );
+            }
+        }
+        DiagSub::Oui { mac } => {
+            let norm = netscan::normalize_mac(&mac)
+                .ok_or_else(|| anyhow!("invalid or non-unicast MAC address: {mac}"))?;
+            match netscan::lookup_oui(&norm) {
+                Some(info) => {
+                    println!(
+                        "{norm}  {} [{}]{}",
+                        info.vendor,
+                        info.device_type.label(),
+                        if info.locally_administered {
+                            " (locally administered)"
+                        } else {
+                            ""
+                        }
+                    );
+                    let creds = device_creds::suggest_for_device(&info.vendor, "");
+                    for c in creds {
+                        println!(
+                            "  default: {} {}  {}:{}  {}/{}  {}",
+                            c.brand,
+                            c.model,
+                            c.protocol,
+                            c.port,
+                            c.username,
+                            c.password_display(),
+                            c.notes
+                        );
+                    }
+                }
+                None => println!("{norm}  Unknown vendor"),
+            }
+        }
+        DiagSub::Creds { query, category } => {
+            let cat = match category.as_deref() {
+                Some(raw) => Some(
+                    DeviceCategory::parse(raw)
+                        .ok_or_else(|| anyhow!("unknown category: {raw}"))?,
+                ),
+                None => None,
+            };
+            let matches = device_creds::search_credentials(query.as_deref().unwrap_or(""), cat);
+            if matches.is_empty() {
+                println!("No matching default credentials.");
+            }
+            for c in matches {
+                println!(
+                    "{} {} [{}]  {}:{}  {}/{}  {}",
+                    c.brand,
+                    c.model,
+                    c.category.label(),
+                    c.protocol,
+                    c.port,
+                    c.username,
+                    c.password_display(),
+                    c.notes
+                );
+            }
         }
     }
     Ok(0)
@@ -1782,6 +2016,8 @@ pub fn run() -> Result<i32> {
                     Command::Share(a) => cmd_share(a).await,
                     Command::Tftp(a) => cmd_tftp(a).await,
                     Command::Http(a) => cmd_http(a).await,
+                    Command::Nfs(a) => cmd_nfs(a).await,
+                    Command::XServer(a) => cmd_xserver(a).await,
                     Command::Exec(a) => cmd_exec(a).await,
                     Command::Sftp(a) => cmd_sftp(a).await,
                     Command::Scp(a) => cmd_scp(a).await,

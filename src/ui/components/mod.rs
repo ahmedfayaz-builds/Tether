@@ -1,6 +1,8 @@
 pub mod command_palette;
+pub mod editor_modal;
 pub mod keygen_view;
 pub mod profile_modal;
+pub mod scanner_view;
 pub mod settings_view;
 pub mod sftp_drawer;
 pub mod sidebar;
@@ -39,6 +41,7 @@ pub fn protocol_color(p: &Palette, protocol: Protocol) -> Color {
         Protocol::Serial => p.orange,
         Protocol::Local => p.accent,
         Protocol::Telnet => p.success,
+        Protocol::Scanner => p.blue,
         Protocol::Keys => p.purple,
         Protocol::Settings => p.muted,
     }
@@ -249,7 +252,8 @@ pub fn view(app: &App) -> El {
                         .child(main_workspace(app)),
                 )
                 .child(drawer_pane(app)),
-        );
+        )
+        .child(footer_bar(app));
 
     if app.palette_open {
         root = root.child(command_palette::view(app));
@@ -258,11 +262,15 @@ pub fn view(app: &App) -> El {
         || app.quick_connect.is_some()
         || app.password_prompt.is_some()
         || app.keyboard_prompt.is_some()
+        || app.workflow_prompt.is_some()
     {
         root = root.child(profile_modal::view(app));
     }
     if app.tunnel_form.is_some() {
         root = root.child(tunnels_drawer::modal(app));
+    }
+    if app.editor.is_some() {
+        root = root.child(editor_modal::view(app));
     }
     if let Some(toast) = &app.toast {
         root = root.child(toast_view(app, toast));
@@ -365,6 +373,7 @@ fn main_workspace<'a>(app: &'a App) -> El {
     match tab.kind {
         TabKind::Terminal => terminal_pane::view(app),
         TabKind::Sftp => sftp_drawer::center_view(app),
+        TabKind::Scanner => scanner_view::view(app),
         TabKind::Keys => keygen_view::view(app),
         TabKind::Settings => settings_view::view(app),
     }
@@ -471,6 +480,51 @@ fn toast_view<'a>(app: &'a App, toast: &'a crate::ui::state::Toast) -> El {
                         .font(theme::BODY_MED)
                         .color(p.text)
                         .truncate(),
+                ),
+        )
+}
+
+fn footer_bar<'a>(app: &'a App) -> El {
+    let p = app.palette();
+    row()
+        .key("footer-bar")
+        .w_full()
+        .h(theme::STATUS_H)
+        .px(12.0)
+        .items_center()
+        .justify_between()
+        .fill(p.sidebar)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+        .child(
+            text(format!(
+                "Tether 0.1.0 · {} host(s) · {} tab(s)",
+                app.sessions.len(),
+                app.tabs.len()
+            ))
+            .font(theme::TINY)
+            .color(p.muted),
+        )
+        .child(
+            el().key("footer-link")
+                .role("link")
+                .label("ahmedfayaz.com")
+                .help("Open https://ahmedfayaz.com")
+                .focusable(true)
+                .focus_on_press()
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .h(22.0)
+                .px(6.0)
+                .radius(4.0)
+                .center_y()
+                .hover_fill(p.card_hover)
+                .on_press(|s: &mut App| s.open_external_url("https://ahmedfayaz.com"))
+                .child(
+                    row()
+                        .gap(5.0)
+                        .center_y()
+                        .child(text("ahmedfayaz.com").font(theme::TINY).color(p.text_secondary))
+                        .child(glyph(&icons::EXTERNAL_LINK, 11.0, p.muted)),
                 ),
         )
 }
