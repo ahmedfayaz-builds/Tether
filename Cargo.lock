@@ -2834,6 +2834,7 @@ dependencies = [
  "hex",
  "hmac",
  "interprocess",
+ "libc",
  "p256",
  "p384",
  "p521",

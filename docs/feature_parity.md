@@ -18,14 +18,18 @@ the Termius docs index, Tabby's README, and the PuTTY 0.81 manual.
 
 Fix sizes: S = hours, M = a day or two, L = a week or more.
 
-## The one gap that matters most
+## Live keyboard input (done after the first audit)
 
-**The terminal does not send individual keystrokes.**
-- **GUI:** typing goes through the command bar, which sends a whole line (`send_command`, `src/ui/state.rs`). `on_key` only handles shortcuts, so there's no Ctrl-C, no Tab completion and no arrow keys, and vim, top, less and htop can't be used.
-- **Resize:** the GUI never sends `SessionCommand::Resize`.
-- **CLI:** `tether ssh` doesn't put the local terminal in raw mode either.
+The terminal used to take whole lines only. Now:
 
-Fixing this means routing key events to the PTY, sending a resize when the pane changes size, and adding raw mode with SIGWINCH to the CLI. It is size **L** and is listed below for you to choose.
+- **GUI:** click the terminal or just type. Every key goes to the session (`src/ui/term_input.rs`, `App::terminal_key`): Ctrl-letters, Tab, Esc, arrows (with application-cursor mode), Home/End, PageUp/Down, F1-F12 and Alt as Meta.
+  - App shortcuts move to Ctrl+Shift while the terminal has the keyboard (Ctrl+Shift+K for the palette, Ctrl+V (Windows) / Ctrl+Shift+V / Shift+Insert to paste). On macOS, Cmd shortcuts stay with the app.
+  - Bracketed paste is honoured, and cursor-position and device-attribute queries are answered.
+  - The grid follows the pane size, and the server is told on each change.
+  - Tests: `clicking_the_terminal_and_typing_sends_keys` and `terminal_grid_follows_the_window_size` run in the Rune runtime, plus unit tests for the encoder.
+  - `live_gui_session_against_openssh` (ignored by default; needs a local sshd) checks `stty size`, Ctrl-C, Tab completion and single echo against real OpenSSH.
+- **CLI:** `tether ssh` puts a real console in raw mode (Windows console VT input, or termios), sizes the remote terminal to the window and follows resizes. `~.` at the start of a line disconnects, as in OpenSSH, and the exit status is the remote shell's. This was checked through a pty against OpenSSH 9.
+- **Local shells** still run on pipes, so Tether edits the line and sends it on Enter. A real ConPTY/PTY is still open.
 
 ## PuTTY suite
 
@@ -56,7 +60,7 @@ Fixing this means routing key events to the PTY, sending a resize when the pane 
 | Keyboard-interactive / 2FA | Works | test `ssh_keyboard_interactive_multi_round` | |
 | GSSAPI / Kerberos | Missing | | L |
 | Connection sharing | Works | `share.rs`; tests `shared_connection_*` | On Linux the abstract socket has no peer check (security, M) |
-| Raw keystrokes and resize | Missing | see top | L |
+| Raw keystrokes and resize | **Done** | see above | |
 | Bell | Missing | BEL dropped in `terminal.rs` | S |
 | Window title (OSC 0/2) | Stub | Parsed into `vt.title`, never shown | S |
 | Mouse select / copy / paste | Missing | Only "copy all output"; the selection helpers in `terminal.rs` are unused | M |
@@ -189,7 +193,7 @@ Fixing this means routing key events to the PTY, sending a resize when the pane 
 | Split panes, tabs | Works | |
 | Quake-style console, progress detection | Missing | M |
 | Alert when a session closes | Missing | S |
-| Copy-on-select, right-click paste | Missing | M |
+| Copy-on-select, right-click paste | Partial | Paste works (Ctrl+Shift+V, Shift+Insert); selection and copy are missing | M |
 | Configurable shortcuts | Missing | The Keybindings page is a read-only list (M) |
 | Shell profiles (PowerShell, WSL, CMD) | Partial | Piped, no ConPTY |
 | Remembered tabs | Missing | S–M |
@@ -214,13 +218,12 @@ The test counts were accurate. These claims were wrong and are now corrected or 
 
 ## Still open, largest first
 
-1. **Raw keystrokes and live resize** in the GUI terminal, plus raw mode in `tether ssh` (L).
-2. **Mouse selection, copy and paste** in the terminal (M).
-3. **A real PTY / ConPTY for local shells**, so PowerShell, WSL and vim work properly (M/L).
-4. **Lock down the agent and share sockets** on Linux with a peer check or a 0700 file socket (M, security).
-5. **SFTP browser:** one connection per tab, rename, dates, drag and drop, edit-in-place (M).
-6. **Host-key prompt** on first connect instead of trusting silently (M).
-7. **X11 over Unix sockets** with a substitute cookie (M).
-8. **Telnet NAWS/TTYPE** and serial framing options (M).
-9. **GUI import/export and session logging** (M).
-10. **Embedded RDP/VNC, X server, Mosh, sync, plugins** (L each).
+1. **Mouse selection and copy** in the terminal (M).
+2. **A real PTY / ConPTY for local shells**, so PowerShell, WSL and vim work properly (M/L).
+3. **Lock down the agent and share sockets** on Linux with a peer check or a 0700 file socket (M, security).
+4. **SFTP browser:** one connection per tab, rename, dates, drag and drop, edit-in-place (M).
+5. **Host-key prompt** on first connect instead of trusting silently (M).
+6. **X11 over Unix sockets** with a substitute cookie (M).
+7. **Telnet NAWS/TTYPE** and serial framing options (M).
+8. **GUI import/export and session logging** (M).
+9. **Embedded RDP/VNC, X server, Mosh, sync, plugins** (L each).

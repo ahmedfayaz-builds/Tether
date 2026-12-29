@@ -11,6 +11,7 @@ pub mod known_hosts;
 pub mod netscan;
 pub mod nfs;
 pub mod ppk;
+pub mod rawterm;
 pub mod share;
 pub mod ssh;
 pub mod telnet;

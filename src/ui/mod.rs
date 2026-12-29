@@ -2,6 +2,7 @@ pub mod backend;
 pub mod components;
 pub mod icons;
 pub mod state;
+pub mod term_input;
 pub mod theme;
 
 pub use state::{on_key, poll, setup, App, SCENES};
@@ -102,6 +103,108 @@ mod tests {
         assert!(rt.find("netscan-target").is_some());
         click(&mut rt, "scanner-subtab-creds");
         assert!(rt.find("cred-search").is_some());
+    }
+
+    fn terminal_size_in(window: (f32, f32)) -> (u16, u16) {
+        let mut app = App::default();
+        app.apply_preview("terminal");
+        let mut rt = Runtime::new(app, view, window, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let pane = rt.state.active_tab().and_then(|t| t.active_pane_ref()).unwrap();
+        assert_eq!((pane.vt.cols as u16, pane.vt.rows as u16), (pane.cols, pane.rows));
+        (pane.cols, pane.rows)
+    }
+
+    #[test]
+    fn terminal_grid_follows_the_window_size() {
+        let big = terminal_size_in((1440.0, 900.0));
+        let small = terminal_size_in((1100.0, 700.0));
+        assert!(big.0 > 100, "a 1440-point window fits more than 100 columns: {big:?}");
+        assert!(small.0 < big.0 && small.1 < big.1, "{big:?} vs {small:?}");
+    }
+
+    #[test]
+    fn clicking_the_terminal_and_typing_sends_keys() {
+        let mut app = App::default();
+        app.apply_preview("terminal");
+        let pane_id = app.active_tab().and_then(|t| t.active_pane_ref()).unwrap().pane_id;
+        let mut rx = app.attach_test_session(pane_id);
+        let mut rt = Runtime::new(app, view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click(&mut rt, &format!("terminal-viewport-{pane_id}"));
+        rt.key(rune::KeyEvent { key: rune::Key::Text("l".into()), mods: rune::Mods::NONE });
+        rt.key(rune::KeyEvent { key: rune::Key::Tab, mods: rune::Mods::NONE });
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::NONE });
+        rt.frame(2.0 / 60.0);
+        let mut sent = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            // The first layout also sends a resize; only typed bytes matter here.
+            if let crate::ssh::SessionCommand::Input(bytes) = cmd {
+                sent.extend(bytes);
+            }
+        }
+        assert_eq!(sent, b"l\t\x1b".to_vec());
+    }
+
+    #[test]
+    #[ignore = "needs a local sshd on port 2222 with /tmp/sshtest/tk"]
+    fn live_gui_session_against_openssh() {
+        let mut app = App::default();
+        app.sessions.push(state::Session {
+            name: "live".into(),
+            user: "root".into(),
+            host: "127.0.0.1".into(),
+            port: 2222,
+            auth: "Public key".into(),
+            key_path: "/tmp/sshtest/tk".into(),
+            ..Default::default()
+        });
+        app.open_session("live");
+        let mut rt = Runtime::new(app, view, (1440.0, 900.0), Env::new(true, 1.0));
+        let mut t = 0.0;
+        let mut step = |rt: &mut Runtime<App>| {
+            let mut tx = rune::Tx::default();
+            state::poll(&mut rt.state, t, &mut tx);
+            t += 1.0 / 60.0;
+            rt.frame(t);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let text = |rt: &Runtime<App>| {
+            let pane = rt.state.active_tab().and_then(|t| t.active_pane_ref()).unwrap();
+            pane.vt.scrollback.iter().chain(pane.vt.lines.iter())
+                .map(|l| l.cells.iter().map(|c| c.ch).collect::<String>())
+                .collect::<Vec<_>>().join("\n")
+        };
+        for _ in 0..100 { step(&mut rt); if text(&rt).contains("root@") { break; } }
+        let pane_id = rt.state.active_tab().and_then(|t| t.active_pane_ref()).unwrap().pane_id;
+        let (x, y) = rt.find(&format!("terminal-viewport-{pane_id}")).unwrap();
+        rt.pointer_down(x, y); rt.pointer_up(x, y); step(&mut rt);
+        let typ = |rt: &mut Runtime<App>, s: &str| for ch in s.chars() {
+            let key = match ch { '\r' => rune::Key::Enter, '\t' => rune::Key::Tab, c => rune::Key::Text(c.to_string()) };
+            rt.key(rune::KeyEvent { key, mods: rune::Mods::NONE });
+        };
+        typ(&mut rt, "stty size\r");
+        for _ in 0..40 { step(&mut rt); }
+        let (cols, rows) = { let p = rt.state.active_tab().and_then(|t| t.active_pane_ref()).unwrap(); (p.cols, p.rows) };
+        let out = text(&rt);
+        eprintln!("grid {cols}x{rows}\n---\n{}", out.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n"));
+        assert!(out.contains(&format!("{rows} {cols}")), "stty size matches the pane");
+        // Ctrl-C interrupts a running command and the shell stays.
+        typ(&mut rt, "sleep 20\r");
+        for _ in 0..10 { step(&mut rt); }
+        rt.key(rune::KeyEvent { key: rune::Key::Command('c'), mods: rune::Mods { ctrl: true, cmd: true, ..rune::Mods::NONE } });
+        for _ in 0..10 { step(&mut rt); }
+        typ(&mut rt, "echo after-$((6*7))\r");
+        for _ in 0..40 { step(&mut rt); }
+        let out = text(&rt);
+        assert!(out.contains("^C") && out.contains("after-42"), "{out}");
+        // Tab completion.
+        typ(&mut rt, "ls /etc/hostn\t\r");
+        for _ in 0..40 { step(&mut rt); }
+        assert!(text(&rt).contains("/etc/hostname"), "{}", text(&rt));
+        let count = text(&rt).matches("stty size").count();
+        assert_eq!(count, 1, "command shown once, not echoed twice");
     }
 }
 
