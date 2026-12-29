@@ -128,7 +128,7 @@ pub fn view(app: &App) -> El {
                                 .color(p.muted),
                         )
                         .child(if active {
-                            text(format!("{} ms", tunnel.latency_ms))
+                            text("running")
                                 .font(theme::TINY)
                                 .color(p.success)
                         } else {

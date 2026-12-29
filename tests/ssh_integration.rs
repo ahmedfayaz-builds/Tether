@@ -12,12 +12,13 @@ use tokio::sync::mpsc::unbounded_channel;
 #[derive(Clone)]
 struct TestServer {
     mfa_stage: u8,
+    pty: bool,
 }
 
 impl server::Server for TestServer {
     type Handler = Self;
     fn new_client(&mut self, _: Option<SocketAddr>) -> Self {
-        TestServer { mfa_stage: 0 }
+        TestServer { mfa_stage: 0, pty: false }
     }
 }
 
@@ -104,6 +105,7 @@ impl server::Handler for TestServer {
         _modes: &[(russh::Pty, u32)],
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        self.pty = true;
         session.channel_success(channel)?;
         Ok(())
     }
@@ -125,6 +127,22 @@ impl server::Handler for TestServer {
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
+        if data == b"eof-first" {
+            // OpenSSH's order: EOF, then exit-status, then close.
+            session.data(channel, CryptoVec::from_slice(b"late\n"))?;
+            session.eof(channel)?;
+            session.exit_status_request(channel, 9)?;
+            session.close(channel)?;
+            return Ok(());
+        }
+        if data == b"pty?" {
+            let msg = if self.pty { "pty:yes\n" } else { "pty:no\n" };
+            session.data(channel, CryptoVec::from_slice(msg.as_bytes()))?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            return Ok(());
+        }
         let msg = format!("ok:{}\n", String::from_utf8_lossy(data));
         session.data(channel, CryptoVec::from_slice(msg.as_bytes()))?;
         session.exit_status_request(channel, 7)?;
@@ -158,6 +176,28 @@ impl server::Handler for TestServer {
         _originator_port: u32,
         _session: &mut server::Session,
     ) -> Result<bool, Self::Error> {
+        if _port_to_connect == 7 {
+            // Echo service that only answers once the client half-closes.
+            tokio::spawn(async move {
+                let mut channel = channel;
+                let mut got = Vec::new();
+                while let Some(msg) = channel.wait().await {
+                    match msg {
+                        russh::ChannelMsg::Data { data } => got.extend_from_slice(&data),
+                        russh::ChannelMsg::Eof => {
+                            let mut reply = b"echo:".to_vec();
+                            reply.extend_from_slice(&got);
+                            let _ = channel.data(&reply[..]).await;
+                            let _ = channel.eof().await;
+                            let _ = channel.close().await;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            return Ok(true);
+        }
         tokio::spawn(async move {
             let _ = channel.data(&b"proxied-through-ssh"[..]).await;
             let _ = channel.eof().await;
@@ -181,7 +221,7 @@ async fn start_server() -> u16 {
         ..Default::default()
     });
     tokio::spawn(async move {
-        let mut sh = TestServer { mfa_stage: 0 };
+        let mut sh = TestServer { mfa_stage: 0, pty: false };
         let running = sh.run_on_socket(config, &listener);
         let _ = running.await;
     });
@@ -585,4 +625,94 @@ async fn ssh_user_certificate_authentication() {
     std::fs::write(&bad_path, bad_cert.to_openssh().unwrap()).unwrap();
     p.certificate_path = Some(bad_path);
     assert!(ssh::run_exec(&p, &opts(None), "echo cert").await.is_err());
+}
+
+#[tokio::test]
+async fn exec_keeps_exit_status_sent_after_eof() {
+    let port = start_server().await;
+    let p = profile(port, AuthMethod::Password);
+    let (code, out, _) = ssh::run_exec(&p, &opts(Some("pw")), "eof-first")
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "late\n");
+    assert_eq!(code, 9, "exit status sent after EOF must not be lost");
+}
+
+#[tokio::test]
+async fn exec_requests_a_pty_only_when_asked() {
+    let port = start_server().await;
+    let p = profile(port, AuthMethod::Password);
+    let (_, out, _) = ssh::run_exec_with(&p, &opts(Some("pw")), "pty?", false)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "pty:no\n");
+    let (_, out, _) = ssh::run_exec_with(&p, &opts(Some("pw")), "pty?", true)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "pty:yes\n");
+}
+
+#[tokio::test]
+async fn compression_and_keepalive_settings_still_connect() {
+    let port = start_server().await;
+    let mut p = profile(port, AuthMethod::Password);
+    p.compression = true;
+    p.keepalive_secs = 5;
+    let (code, out, _) = ssh::run_exec(&p, &opts(Some("pw")), "echo z")
+        .await
+        .unwrap();
+    assert_eq!(code, 7);
+    assert_eq!(String::from_utf8(out).unwrap(), "ok:echo z\n");
+}
+
+#[tokio::test]
+async fn local_forward_delivers_reply_after_client_half_close() {
+    let port = start_server().await;
+    let p = profile(port, AuthMethod::Password);
+    let probe = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let local_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let tunnel = TunnelProfile {
+        name: "half-close".into(),
+        session: "test".into(),
+        kind: TunnelKind::Local,
+        bind_host: "127.0.0.1".into(),
+        bind_port: local_port,
+        dest_host: "127.0.0.1".into(),
+        dest_port: 7,
+        autostart: false,
+    };
+    let (stop_tx, stop_rx) = unbounded_channel::<()>();
+    let sink: EventSink = Arc::new(|_| {});
+    let p_worker = p.clone();
+    let o_worker = opts(Some("pw"));
+    let task =
+        tokio::spawn(
+            async move { ssh::run_tunnel(&p_worker, &o_worker, &tunnel, sink, stop_rx).await },
+        );
+    let mut stream = None;
+    for _ in 0..100 {
+        if let Ok(s) = tokio::net::TcpStream::connect(("127.0.0.1", local_port)).await {
+            stream = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let mut stream = stream.expect("local forward listener did not come up");
+    stream.write_all(b"ping").await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut reply = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    // The test server's generic data handler also echoes "ping" straight back;
+    // what matters is the reply sent only after the half-close arrives.
+    assert!(
+        reply.ends_with(b"echo:ping"),
+        "reply after half-close was dropped: {:?}",
+        String::from_utf8_lossy(&reply)
+    );
+    let _ = stop_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
 }

@@ -952,7 +952,8 @@ async fn cmd_ssh(args: SshArgs) -> Result<i32> {
     }
     if !args.command.is_empty() {
         let command = args.command.join(" ");
-        let (code, stdout, stderr) = ssh::run_exec(&profile, &opts, &command).await?;
+        let (code, stdout, stderr) =
+            ssh::run_exec_with(&profile, &opts, &command, args.pty).await?;
         std::io::stdout().write_all(&stdout)?;
         std::io::stderr().write_all(&stderr)?;
         return Ok(code as i32);
@@ -1176,10 +1177,29 @@ async fn sftp_run_line(
     if line.is_empty() || line.starts_with('#') {
         return Ok(());
     }
-    let mut parts = line.split_whitespace();
+    // Quotes keep names with spaces together: get "My File.txt"
+    let words = ssh::split_shell_words(line)?;
+    let mut parts = words.iter().map(String::as_str);
     let cmd = parts.next().unwrap_or("");
-    let arg1 = parts.next();
-    let arg2 = parts.next();
+    let (recursive, mut parts): (bool, Vec<&str>) = {
+        let rest: Vec<&str> = parts.collect();
+        let recursive = rest.first() == Some(&"-r");
+        (recursive, rest.into_iter().filter(|a| *a != "-r").collect())
+    };
+    parts.truncate(2);
+    let arg1 = parts.first().copied();
+    let arg2 = parts.get(1).copied();
+    if let Some(command) = cmd.strip_prefix('!') {
+        let shell_line = line.trim_start().trim_start_matches('!').trim();
+        let shell_line = if shell_line.is_empty() { command } else { shell_line };
+        let status = if cfg!(windows) {
+            std::process::Command::new("cmd").args(["/C", shell_line]).status()
+        } else {
+            std::process::Command::new("sh").args(["-c", shell_line]).status()
+        };
+        status.with_context(|| format!("run local command {shell_line}"))?;
+        return Ok(());
+    }
     match cmd {
         "ls" | "dir" => {
             let path = arg1.map(|p| resolve_remote(cwd, p)).unwrap_or_else(|| cwd.clone());
@@ -1198,7 +1218,11 @@ async fn sftp_run_line(
             let Some(remote) = arg1 else { bail!("usage: get REMOTE [LOCAL]"); };
             let remote_path = resolve_remote(cwd, remote);
             let local = arg2.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(remote_basename(&remote_path)));
-            let n = client.download(&remote_path, &local).await?;
+            let n = if recursive || client.is_dir(&remote_path).await {
+                client.download_recursive(&remote_path, &local).await?
+            } else {
+                client.download(&remote_path, &local).await?
+            };
             println!("Downloaded {remote_path} -> {} ({n} bytes)", local.display());
         }
         "put" => {
@@ -1225,8 +1249,19 @@ async fn sftp_run_line(
             let (Some(a), Some(b)) = (arg1, arg2) else { bail!("usage: mv FROM TO"); };
             client.rename(&resolve_remote(cwd, a), &resolve_remote(cwd, b)).await?;
         }
+        "chmod" => {
+            let (Some(mode), Some(path)) = (arg1, arg2) else { bail!("usage: chmod MODE PATH (octal, e.g. 644)"); };
+            let mode = u32::from_str_radix(mode, 8).map_err(|_| anyhow!("chmod mode must be octal, e.g. 644"))?;
+            client.chmod(&resolve_remote(cwd, path), mode).await?;
+        }
+        "lcd" => {
+            let dir = arg1.map(PathBuf::from).or_else(dirs::home_dir).ok_or_else(|| anyhow!("usage: lcd PATH"))?;
+            std::env::set_current_dir(&dir).with_context(|| format!("lcd {}", dir.display()))?;
+            println!("New local directory is {}", std::env::current_dir()?.display());
+        }
+        "lpwd" => println!("Current local directory is {}", std::env::current_dir()?.display()),
         "exit" | "quit" | "bye" => *keep_going = false,
-        "help" | "?" => println!("Commands: ls [path], cd [path], pwd, get REMOTE [LOCAL], put LOCAL [REMOTE], mkdir PATH, rm PATH, rmdir PATH, mv FROM TO, exit"),
+        "help" | "?" => println!("Commands: ls [path], cd [path], pwd, get [-r] REMOTE [LOCAL], put LOCAL [REMOTE], mkdir PATH, rm PATH, rmdir PATH, mv FROM TO, chmod MODE PATH, lcd [PATH], lpwd, !COMMAND, exit"),
         other => bail!("unknown sftp command: {other}"),
     }
     Ok(())
@@ -1357,24 +1392,49 @@ fn parse_remote_spec(spec: &str) -> Option<RemoteSpec> {
     })
 }
 
-fn profile_for_spec(conn: &ConnectionArgs, spec: &RemoteSpec) -> SessionProfile {
-    let mut p = SessionProfile::default();
+fn profile_for_spec(conn: &ConnectionArgs, spec: &RemoteSpec) -> Result<SessionProfile> {
+    // `--load` starts from the saved session, like `tether ssh --load`; the
+    // host in the path still wins so `--load prod web2:/tmp` reaches web2.
+    let mut p = match &conn.load {
+        Some(name) => config_store()
+            .load()?
+            .find_session(name)
+            .cloned()
+            .ok_or_else(|| anyhow!("saved session not found: {name}"))?,
+        None => {
+            let mut p = SessionProfile::default();
+            p.auth = AuthMethod::Password;
+            p
+        }
+    };
+    p.protocol = Protocol::Ssh;
     p.name = format!("{}@{}", spec.user, spec.host);
     p.host = spec.host.clone();
-    p.port = conn.port.or(spec.port).unwrap_or(22);
-    p.username = if spec.user.is_empty() {
-        conn.user.clone().unwrap_or_default()
-    } else {
-        spec.user.clone()
-    };
-    p.auth = if conn.identity.is_some() || conn.load.is_some() {
-        AuthMethod::PublicKey
-    } else {
-        AuthMethod::Password
-    };
-    p.key_path = conn.identity.clone();
-    p.certificate_path = conn.certificate.clone();
-    p
+    p.port = conn.port.or(spec.port).unwrap_or(if conn.load.is_some() { p.port } else { 22 });
+    if !spec.user.is_empty() {
+        p.username = spec.user.clone();
+    } else if let Some(user) = &conn.user {
+        p.username = user.clone();
+    }
+    if let Some(id) = &conn.identity {
+        p.key_path = Some(id.clone());
+        p.auth = AuthMethod::PublicKey;
+    }
+    if let Some(cert) = &conn.certificate {
+        p.certificate_path = Some(cert.clone());
+    }
+    if conn.strict_host_key {
+        p.strict_host_key = true;
+    }
+    if let Some(jump) = &conn.proxy_jump {
+        p.proxy_jump = (!jump.trim().is_empty() && !jump.eq_ignore_ascii_case("none"))
+            .then(|| jump.trim().to_string());
+    }
+    if let Some(command) = &conn.proxy_command {
+        p.proxy_command = (!command.trim().is_empty() && !command.eq_ignore_ascii_case("none"))
+            .then(|| command.trim().to_string());
+    }
+    Ok(p)
 }
 
 async fn cmd_scp(args: ScpArgs) -> Result<i32> {
@@ -1392,7 +1452,7 @@ async fn cmd_scp(args: ScpArgs) -> Result<i32> {
         match (any_remote_src, dest_remote.is_some()) {
             (false, true) => {
                 let spec = dest_remote.unwrap();
-                let profile = profile_for_spec(&args.conn, &spec);
+                let profile = profile_for_spec(&args.conn, &spec)?;
                 let opts = default_connect_options(&profile, &args.conn)?;
                 let local_paths: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
                 let bytes =
@@ -1409,7 +1469,7 @@ async fn cmd_scp(args: ScpArgs) -> Result<i32> {
                     bail!("cannot mix local and remote sources");
                 }
                 let spec = source_remotes[0].clone().unwrap();
-                let profile = profile_for_spec(&args.conn, &spec);
+                let profile = profile_for_spec(&args.conn, &spec)?;
                 let opts = default_connect_options(&profile, &args.conn)?;
                 let bytes =
                     ssh::scp_download(&profile, &opts, &spec.path, Path::new(dest), args.recursive)
@@ -1424,7 +1484,7 @@ async fn cmd_scp(args: ScpArgs) -> Result<i32> {
     match (any_remote_src, dest_remote.is_some()) {
         (false, true) => {
             let spec = dest_remote.unwrap();
-            let profile = profile_for_spec(&args.conn, &spec);
+            let profile = profile_for_spec(&args.conn, &spec)?;
             let opts = default_connect_options(&profile, &args.conn)?;
             let client = SftpClient::connect(&profile, &opts).await?;
             let dest_is_dir = spec.path.ends_with('/') || sources.len() > 1;
@@ -1461,7 +1521,7 @@ async fn cmd_scp(args: ScpArgs) -> Result<i32> {
                 bail!("cannot mix local and remote sources");
             }
             let spec = source_remotes[0].clone().unwrap();
-            let profile = profile_for_spec(&args.conn, &spec);
+            let profile = profile_for_spec(&args.conn, &spec)?;
             let opts = default_connect_options(&profile, &args.conn)?;
             let client = SftpClient::connect(&profile, &opts).await?;
             let local = Path::new(dest);

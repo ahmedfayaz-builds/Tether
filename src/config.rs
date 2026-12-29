@@ -151,6 +151,8 @@ pub struct SessionProfile {
     pub sftp_follow: bool,
     #[serde(default)]
     pub strict_host_key: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 fn default_host() -> String {
@@ -213,6 +215,7 @@ impl Default for SessionProfile {
             baud: default_baud(),
             sftp_follow: true,
             strict_host_key: false,
+            tags: Vec::new(),
         }
     }
 }
@@ -365,6 +368,12 @@ pub struct Settings {
     pub scrollback_lines: usize,
     #[serde(default = "yes")]
     pub show_cursor: bool,
+    #[serde(default = "default_auto_lock")]
+    pub auto_lock_minutes: u16,
+}
+
+fn default_auto_lock() -> u16 {
+    15
 }
 
 fn default_theme() -> String {
@@ -396,6 +405,7 @@ impl Default for Settings {
             strict_host_keys: false,
             scrollback_lines: default_scrollback(),
             show_cursor: true,
+            auto_lock_minutes: default_auto_lock(),
         }
     }
 }
@@ -549,7 +559,14 @@ pub fn parse_quick_connect(input: &str) -> Result<QuickConnect> {
         anyhow::bail!("host is empty");
     }
     if protocol == Protocol::Serial {
-        rest = rest.trim_start_matches('/');
+        // `serial://COM3` and `serial:///COM3` name COM3, but
+        // `serial:///dev/ttyUSB0` must keep its leading slash.
+        let trimmed = rest.trim_start_matches('/');
+        rest = if trimmed.contains('/') {
+            &rest[rest.len() - trimmed.len() - 1..]
+        } else {
+            trimmed
+        };
     }
     let default_port = match protocol {
         Protocol::Ssh => 22,
@@ -965,6 +982,10 @@ mod tests {
         let q = parse_quick_connect("ssh [::1]:2200").unwrap();
         assert_eq!(q.host, "::1");
         assert_eq!(q.port, 2200);
+        let q = parse_quick_connect("serial:///dev/ttyUSB0").unwrap();
+        assert_eq!(q.host, "/dev/ttyUSB0");
+        let q = parse_quick_connect("serial:///COM4").unwrap();
+        assert_eq!(q.host, "COM4");
         let q = parse_quick_connect("serial COM3").unwrap();
         assert_eq!(q.protocol, Protocol::Serial);
         let q = parse_quick_connect("ssh://alice@example.com:2200").unwrap();

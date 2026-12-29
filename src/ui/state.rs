@@ -280,6 +280,7 @@ impl Session {
             baud: self.baud,
             sftp_follow: base.map_or(true, |b| b.sftp_follow),
             strict_host_key: base.is_some_and(|b| b.strict_host_key),
+            tags: self.tags.clone(),
         }
     }
 
@@ -312,7 +313,7 @@ impl Session {
             } else {
                 p.folder.clone()
             },
-            tags: Vec::new(),
+            tags: p.tags.clone(),
             protocol,
             status: Status::Idle,
             last_used: "—".into(),
@@ -728,14 +729,31 @@ pub struct TerminalPane {
     block_parser: BlockOutputParser,
 }
 
+/// Remote shells (SSH, Telnet, serial consoles) echo what they receive, so
+/// only a local shell, which runs on plain pipes, needs the command bar to
+/// echo the line itself. Echoing for the others showed every command twice.
+fn needs_password_prompt(profile: &SessionProfile) -> bool {
+    // Only SSH takes a password up front. Telnet, Rlogin, Raw and serial
+    // consoles ask for one in the terminal itself.
+    profile.protocol == crate::config::Protocol::Ssh && profile.auth == ConfigAuth::Password
+}
+
+fn needs_local_echo(protocol: Protocol) -> bool {
+    protocol == Protocol::Local
+}
+
 impl TerminalPane {
     pub fn new(session: &Session) -> Self {
         Self::new_with_settings(session, session.font_size, 5000)
     }
 
     pub fn new_with_settings(session: &Session, font_size: u16, scrollback: usize) -> Self {
-        let cols: usize = 100;
-        let rows: usize = 30;
+        let (cols, rows) = session
+            .base
+            .as_ref()
+            .map_or((100, 30), |b| (b.cols, b.rows));
+        let cols = (cols as usize).clamp(20, 500);
+        let rows = (rows as usize).clamp(5, 200);
         let mut vt = Terminal::new(cols, rows);
         vt.max_scrollback = scrollback.clamp(100, 50_000);
         let prompt = match session.protocol {
@@ -1035,6 +1053,9 @@ pub struct TunnelRow {
     pub session: String,
     pub active: bool,
     pub latency_ms: u32,
+    /// Start this forward when Tether opens. Saved from whether it was
+    /// running when the config was last written.
+    pub autostart: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1533,6 +1554,7 @@ enum SftpResult {
 enum SftpOp {
     Upload { local: PathBuf, remote: String },
     Download { remote: String, local: PathBuf },
+    DownloadDir { remote: String, local: PathBuf },
     Mkdir(String),
     RemoveFile(String),
     RemoveDir(String),
@@ -1628,6 +1650,10 @@ pub struct App {
     event_rx: Receiver<AppEvent>,
     live: HashMap<u64, LiveSession>,
     tunnel_stops: HashMap<u32, tokio::sync::mpsc::UnboundedSender<()>>,
+    tunnels_started: bool,
+    /// Last keyboard input, for locking the vault after the idle time set in
+    /// Settings > Security.
+    last_activity: Instant,
     next_id: u64,
 }
 
@@ -1682,6 +1708,7 @@ impl App {
                 session: t.session.clone(),
                 active: false,
                 latency_ms: 0,
+                autostart: t.autostart,
             })
             .collect();
         let macros: Vec<MacroItem> = saved
@@ -1699,6 +1726,10 @@ impl App {
             scrollback: saved.settings.scrollback_lines.clamp(500, 50_000) as u16,
             confirm_close: saved.settings.confirm_close,
             show_cursor: saved.settings.show_cursor,
+            auto_lock_minutes: match saved.settings.auto_lock_minutes {
+                0 => 0,
+                m => m.clamp(1, 24 * 60),
+            },
             ..Default::default()
         };
         let _ = &mut settings;
@@ -1805,6 +1836,8 @@ impl App {
             event_rx,
             live: HashMap::new(),
             tunnel_stops: HashMap::new(),
+            tunnels_started: false,
+            last_activity: Instant::now(),
             next_id: 1,
         }
     }
@@ -1884,7 +1917,7 @@ impl App {
                     bind_port,
                     dest_host,
                     dest_port,
-                    autostart: row.active,
+                    autostart: row.autostart,
                 })
             })
             .collect();
@@ -1892,6 +1925,7 @@ impl App {
         self.saved.settings.font_size = self.settings.font_size as f32;
         self.saved.settings.scrollback_lines = self.settings.scrollback as usize;
         self.saved.settings.show_cursor = self.settings.show_cursor;
+        self.saved.settings.auto_lock_minutes = self.settings.auto_lock_minutes;
         self.saved.settings.confirm_close = self.settings.confirm_close;
         self.saved.settings.sftp_follow = self.follow_cd;
         if let Err(err) = store.save(&self.saved) {
@@ -2734,6 +2768,9 @@ impl App {
                         SftpOp::Download { remote, local } => {
                             client.download(&remote, &local).await.map(|_| ())
                         }
+                        SftpOp::DownloadDir { remote, local } => {
+                            client.download_recursive(&remote, &local).await.map(|_| ())
+                        }
                         SftpOp::Mkdir(path) => client.mkdir(&path).await,
                         SftpOp::RemoveFile(path) => client.remove_file(&path).await,
                         SftpOp::RemoveDir(path) => client.remove_dir(&path).await,
@@ -2785,11 +2822,16 @@ impl App {
             .unwrap_or_default()
             .join(self.sftp_local.path.iter().collect::<PathBuf>())
             .join(&name);
-        self.sftp_run(
-            tab_id,
-            format!("Downloaded {name}"),
-            SftpOp::Download { remote, local },
-        );
+        let is_dir = self
+            .sftp_remote_entries
+            .iter()
+            .any(|entry| entry.name == name && entry.is_dir);
+        let op = if is_dir {
+            SftpOp::DownloadDir { remote, local }
+        } else {
+            SftpOp::Download { remote, local }
+        };
+        self.sftp_run(tab_id, format!("Downloaded {name}"), op);
     }
 
     pub fn sftp_mkdir(&mut self) {
@@ -2905,9 +2947,32 @@ impl App {
         };
         self.vault = Some(vault);
         self.vault_passphrase = Some(passphrase);
+        self.last_activity = Instant::now();
         self.vault_pass_input.replace_text("");
         self.vault_error = None;
         self.toast("Vault unlocked", ToastTone::Success);
+    }
+
+    /// Lock the vault once it has sat unlocked with no keyboard input for
+    /// the auto-lock time. Returns true when it locked.
+    pub fn vault_auto_lock_due(&mut self, now: Instant) -> bool {
+        let minutes = self.settings.auto_lock_minutes;
+        if self.vault.is_none() || minutes == 0 {
+            return false;
+        }
+        if now.saturating_duration_since(self.last_activity)
+            < Duration::from_secs(u64::from(minutes) * 60)
+        {
+            return false;
+        }
+        self.vault = None;
+        self.vault_passphrase = None;
+        self.vault_error = None;
+        self.toast(
+            format!("Vault locked after {minutes} minutes without input"),
+            ToastTone::Info,
+        );
+        true
     }
 
     pub fn vault_lock(&mut self) {
@@ -2994,7 +3059,7 @@ impl App {
         self.active_tab = tab_index;
         self.select_pane(tab_index, pane_id);
         let password = self.resolve_password(&profile);
-        if profile.auth == ConfigAuth::Password && password.is_none() {
+        if needs_password_prompt(&profile) && password.is_none() {
             let user = if profile.username.is_empty() {
                 "root"
             } else {
@@ -3029,7 +3094,7 @@ impl App {
         };
         let profile = session.to_profile();
         let password = self.resolve_password(&profile);
-        if profile.auth == ConfigAuth::Password && password.is_none() {
+        if needs_password_prompt(&profile) && password.is_none() {
             self.password_prompt = Some(PasswordPrompt::new(
                 name,
                 &format!("{}@{}", session.user, session.host),
@@ -3142,8 +3207,8 @@ impl App {
         if password.is_some() {
             opts.password = password;
         }
-        let cols = 100;
-        let rows = 30;
+        let cols = profile.cols.clamp(20, 500);
+        let rows = profile.rows.clamp(5, 200);
         self.live.insert(live_id, LiveSession { cmd_tx });
         std::thread::spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -3363,7 +3428,7 @@ impl App {
                 let echo = format!("{command}\r\n");
                 for tab in &mut self.tabs {
                     for pane in &mut tab.panes {
-                        if pane.live_id.is_some() {
+                        if pane.live_id.is_some() && needs_local_echo(pane.protocol) {
                             pane.vt.feed(echo.as_bytes());
                             pane.begin_block(command);
                         }
@@ -3383,7 +3448,9 @@ impl App {
             return false;
         }
         if let Some(terminal) = self.active_terminal_mut() {
-            terminal.vt.feed(format!("{command}\r\n").as_bytes());
+            if needs_local_echo(terminal.protocol) {
+                terminal.vt.feed(format!("{command}\r\n").as_bytes());
+            }
             terminal.begin_block(command);
         }
         true
@@ -3541,6 +3608,23 @@ impl App {
         }
     }
 
+    /// Start every saved forward that was running when Tether last saved.
+    pub fn start_autostart_tunnels(&mut self) {
+        if self.tunnels_started {
+            return;
+        }
+        self.tunnels_started = true;
+        let ids: Vec<u32> = self
+            .tunnels
+            .iter()
+            .filter(|t| t.autostart && !t.active)
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            self.toggle_tunnel(id);
+        }
+    }
+
     pub fn toggle_tunnel(&mut self, id: u32) {
         let Some(row) = self.tunnels.iter().find(|t| t.id == id).cloned() else {
             return;
@@ -3552,6 +3636,7 @@ impl App {
             if let Some(tunnel) = self.tunnels.iter_mut().find(|t| t.id == id) {
                 tunnel.active = false;
                 tunnel.latency_ms = 0;
+                tunnel.autostart = false;
             }
             self.toast(format!("Stopped forward {}", row.name), ToastTone::Info);
             return;
@@ -3610,6 +3695,7 @@ impl App {
         if let Some(tunnel) = self.tunnels.iter_mut().find(|t| t.id == id) {
             tunnel.active = true;
             tunnel.latency_ms = 0;
+            tunnel.autostart = true;
         }
         self.tunnel_stops.insert(id, stop_tx);
         self.toast(format!("Starting forward {}", row.name), ToastTone::Info);
@@ -3693,6 +3779,7 @@ impl App {
                 session,
                 active: false,
                 latency_ms: 0,
+                autostart: false,
             });
         }
         self.tunnel_form = None;
@@ -5146,6 +5233,9 @@ impl App {
                         }
                         if message.contains("stopped") {
                             self.tunnel_stops.remove(&id);
+                            if let Some(tunnel) = self.tunnels.iter_mut().find(|t| t.id == id) {
+                                tunnel.active = false;
+                            }
                         }
                     }
                     Err(error) => {
@@ -5182,16 +5272,21 @@ fn parse_host_port(value: &str) -> Option<(String, u16)> {
 
 pub fn setup(s: &mut App, waker: Waker) {
     s.waker = Some(waker);
+    s.start_autostart_tunnels();
 }
 
 pub fn poll(s: &mut App, now: f64, _tx: &mut Tx) -> bool {
-    let had_events = s.drain_events();
+    let locked = s.vault_auto_lock_due(Instant::now());
+    let had_events = s.drain_events() || locked;
     let had_toast = s.toast.is_some();
     s.update_toast(now);
     had_events || had_toast || s.toast.is_some()
 }
 
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let now = Instant::now();
+    s.vault_auto_lock_due(now);
+    s.last_activity = now;
     // While a dialog is open (a password or 2FA prompt, an editor, a confirmation),
     // global shortcuts must not switch tabs or open other views behind it: a password
     // typed into the prompt would otherwise go to whatever tab became active.
@@ -5375,6 +5470,71 @@ mod tests {
     }
 
     #[test]
+    fn command_bar_echoes_only_for_local_shells() {
+        assert!(needs_local_echo(Protocol::Local));
+        for protocol in [Protocol::Ssh, Protocol::Telnet, Protocol::Serial] {
+            assert!(!needs_local_echo(protocol), "{protocol:?} echoes remotely");
+        }
+    }
+
+    #[test]
+    fn only_ssh_password_sessions_prompt_before_connecting() {
+        let mut p = SessionProfile {
+            auth: ConfigAuth::Password,
+            ..Default::default()
+        };
+        assert!(needs_password_prompt(&p));
+        p.protocol = crate::config::Protocol::Telnet;
+        assert!(!needs_password_prompt(&p));
+        p.protocol = crate::config::Protocol::Ssh;
+        p.auth = ConfigAuth::PublicKey;
+        assert!(!needs_password_prompt(&p));
+    }
+
+    #[test]
+    fn terminal_uses_the_saved_size() {
+        let mut session = sample_session();
+        let mut base = session.to_profile();
+        base.cols = 132;
+        base.rows = 43;
+        session.base = Some(base);
+        let pane = TerminalPane::new(&session);
+        assert_eq!((pane.cols, pane.rows), (132, 43));
+    }
+
+    #[test]
+    fn vault_locks_after_idle_time() {
+        let mut app = App {
+            vault: Some(Vault::new()),
+            ..Default::default()
+        };
+        app.settings.auto_lock_minutes = 5;
+        let start = app.last_activity;
+        assert!(!app.vault_auto_lock_due(start + Duration::from_secs(4 * 60)));
+        assert!(app.vault.is_some());
+        assert!(app.vault_auto_lock_due(start + Duration::from_secs(5 * 60 + 1)));
+        assert!(app.vault.is_none());
+    }
+
+    #[test]
+    fn running_forwards_are_saved_to_start_next_time() {
+        let mut cfg = AppConfig::default();
+        cfg.tunnels.push(TunnelProfile {
+            name: "db".into(),
+            session: "nowhere".into(),
+            kind: ConfigTunnelKind::Local,
+            bind_host: "127.0.0.1".into(),
+            bind_port: 15432,
+            dest_host: "db".into(),
+            dest_port: 5432,
+            autostart: true,
+        });
+        let app = App::from_config(None, cfg);
+        assert!(app.tunnels[0].autostart);
+        assert!(!app.tunnels[0].active, "starts only once the UI is set up");
+    }
+
+    #[test]
     fn clean_app_starts_empty_with_obsidian_theme() {
         let app = App::default();
         assert!(app.sessions.is_empty());
@@ -5509,6 +5669,7 @@ mod tests {
         assert_eq!(loaded.host, "192.0.2.10");
         assert_eq!(loaded.key_path, "~/.tether/keys/edge.ppk");
         assert_eq!(loaded.startup_command, "tmux attach");
+        assert_eq!(loaded.tags, vec!["edge".to_string(), "prod".to_string()]);
     }
 
     #[test]
@@ -5575,6 +5736,7 @@ mod tests {
             session: "edge-box".into(),
             active: false,
             latency_ms: 0,
+            autostart: false,
         });
         app.toggle_tunnel(1);
         assert!(app.tunnels[0].active);
@@ -5716,6 +5878,7 @@ mod tests {
             session: "edge-box".into(),
             active: false,
             latency_ms: 0,
+            autostart: false,
         });
         app.open_profile("edge-box");
         app.profile.as_mut().unwrap().name.replace_text("edge-renamed");
