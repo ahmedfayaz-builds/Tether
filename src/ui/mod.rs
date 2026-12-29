@@ -90,6 +90,19 @@ mod tests {
         assert!(rt.find("split-vertical-1").is_some());
         assert!(rt.find("split-horizontal-1").is_some());
     }
+
+    #[test]
+    fn rune_runtime_renders_footer_scanner_and_credentials() {
+        let mut rt = Runtime::new(App::default(), view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("footer-link").is_some());
+        click(&mut rt, "nav-Scanner");
+        assert_eq!(rt.state.sidebar_section, state::SidebarSection::Scanner);
+        click(&mut rt, "sidebar-open-scanner");
+        assert!(rt.find("netscan-target").is_some());
+        click(&mut rt, "scanner-subtab-creds");
+        assert!(rt.find("cred-search").is_some());
+    }
 }
 
 pub fn run() -> anyhow::Result<i32> {

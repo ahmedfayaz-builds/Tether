@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: tether-windows-x86_64.exe
+            bin: target/release/tether.exe
+            universal_mac: false
+          - os: ubuntu-latest
+            artifact: tether-linux-x86_64
+            bin: target/release/tether
+            universal_mac: false
+          - os: macos-latest
+            artifact: tether-macos-universal
+            bin: target/universal-apple-darwin/release/tether
+            universal_mac: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libudev-dev pkg-config mesa-vulkan-drivers libvulkan1 \
+            libxkbcommon-dev libwayland-dev libgtk-3-dev
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        if: ${{ !matrix.universal_mac }}
+        run: cargo build --release --locked
+
+      - name: Build macOS Universal binary (arm64 + x86_64)
+        if: ${{ matrix.universal_mac }}
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p target/universal-apple-darwin/release
+          lipo -create -output target/universal-apple-darwin/release/tether \
+            target/aarch64-apple-darwin/release/tether \
+            target/x86_64-apple-darwin/release/tether
+
+      - name: Stage artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
+
+      - name: Upload unsigned artifact
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-${{ matrix.os }}
+          path: dist/${{ matrix.artifact }}
+
+      # SignPath Foundation free OSS code signing (Windows only).
+      # Activates automatically once SIGNPATH_API_TOKEN and repo variables are configured.
+      # See docs/signpath.md for the one-time setup steps.
+      - name: Sign Windows binary via SignPath Foundation
+        if: runner.os == 'Windows' && env.SIGNPATH_ENABLED == 'true'
+        env:
+          SIGNPATH_ENABLED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist-signed
+
+      - name: Upload signed Windows artifact
+        if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-windows-latest
+          path: dist-signed/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-ubuntu-latest
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-macos-latest
+          path: dist
+
+      - name: Download signed Windows artifact (if available)
+        id: dl_signed
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: signed-windows-latest
+          path: dist
+
+      - name: Download unsigned Windows artifact (fallback before SignPath setup)
+        if: steps.dl_signed.outcome != 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-windows-latest
+          path: dist
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*

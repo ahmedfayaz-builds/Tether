@@ -362,6 +362,11 @@ fn local_panel<'a>(app: &'a App, p: &'a crate::ui::theme::Palette) -> El {
                 .justify_end()
                 .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
                 .child(if has_selection {
+                    secondary_button(p, "Edit").on_press(|s: &mut App| s.edit_selected_local())
+                } else {
+                    el().size(0.0, 0.0)
+                })
+                .child(if has_selection {
                     secondary_button(p, "Upload").on_press(|s: &mut App| s.sftp_upload_selected())
                 } else {
                     el().size(0.0, 0.0)
@@ -516,6 +521,12 @@ fn remote_panel<'a>(app: &'a App, p: &'a crate::ui::theme::Palette) -> El {
                             .w_full()
                             .gap(8.0)
                             .justify_end()
+                            .child(if has_selection {
+                                secondary_button(p, "Edit")
+                                    .on_press(|s: &mut App| s.edit_selected_remote())
+                            } else {
+                                el().size(0.0, 0.0)
+                            })
                             .child(if has_selection {
                                 secondary_button(p, "Download")
                                     .on_press(|s: &mut App| s.sftp_download_selected())

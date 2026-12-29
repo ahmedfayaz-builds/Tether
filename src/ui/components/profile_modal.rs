@@ -2,9 +2,11 @@ use super::{
     field, glyph, icon_button, labeled_row as labeled, pill, primary_button, secondary_button,
     switch,
 };
+use crate::device_creds;
 use crate::ui::icons;
 use crate::ui::state::{
     App, KeyboardPromptState, PasswordPrompt, ProfileForm, ProfileTab, Protocol, QuickConnectForm,
+    WorkflowPrompt,
 };
 use crate::ui::theme::{self, Palette};
 use rune::{col, el, row, text, Color, Cursor, El, ScrollSpec, TextEdit};
@@ -12,6 +14,9 @@ use rune::{col, el, row, text, Color, Cursor, El, ScrollSpec, TextEdit};
 pub fn view(app: &App) -> El {
     if let Some(tab_id) = app.pending_close {
         return close_confirm_view(app, tab_id);
+    }
+    if let Some(prompt) = app.workflow_prompt.as_ref() {
+        return workflow_view(app, prompt);
     }
     if let Some(prompt) = app.keyboard_prompt.as_ref() {
         return keyboard_view(app, prompt);
@@ -362,6 +367,75 @@ fn general_tab<'a>(app: &'a App, form: &'a ProfileForm) -> El {
                 .on_edit(|s: &mut App| &mut s.profile.as_mut().unwrap().tags)
                 .label("Tags"),
         ))
+        .child(device_preset_picker(&p, form))
+}
+
+fn device_preset_picker<'a>(p: &'a Palette, form: &'a ProfileForm) -> El {
+    let matches = device_creds::search_credentials(&form.preset_query.text, None);
+    let mut chips = row().w_full().gap(6.0).scroll_x().items_center();
+    for cred in matches.into_iter().take(4) {
+        let cred_id = cred.id;
+        chips = chips.child(
+            el().key(format!("profile-preset-{cred_id}"))
+                .role("button")
+                .label(format!("Apply {}", cred.display_title()))
+                .help(format!(
+                    "{} · {}/{} (password kept in memory only)",
+                    cred.model,
+                    cred.username,
+                    cred.password_display()
+                ))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(26.0)
+                .px(8.0)
+                .center()
+                .radius(5.0)
+                .fill(p.input)
+                .border(1.0, p.border)
+                .hover_fill(p.card_hover)
+                .on_press(move |s: &mut App| s.apply_credential_to_profile_form(cred_id))
+                .child(
+                    text(format!("{} ({})", cred.brand, cred.username))
+                        .font(theme::TINY)
+                        .color(p.text_secondary),
+                ),
+        );
+    }
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("Default device preset")
+                        .font(theme::SMALL)
+                        .color(p.text_secondary),
+                )
+                .child(if form.preset_password.is_some() {
+                    text("preset password held in memory")
+                        .font(theme::TINY)
+                        .color(p.accent)
+                } else {
+                    el().size(0.0, 0.0)
+                }),
+        )
+        .child(
+            field(
+                &form.preset_query,
+                "Search MikroTik, UniFi, Raspberry Pi, Cisco…",
+                theme::BODY,
+                p,
+            )
+            .key("profile-preset-search")
+            .h(32.0)
+            .on_edit(|s: &mut App| &mut s.profile.as_mut().unwrap().preset_query)
+            .label("Default device preset search"),
+        )
+        .child(chips)
 }
 
 fn auth_tab<'a>(app: &'a App, form: &'a ProfileForm) -> El {
@@ -801,7 +875,17 @@ fn quick_view<'a>(app: &'a App, form: &'a QuickConnectForm) -> El {
                             )
                             .w(110.0),
                         ),
-                ),
+                )
+                .child(labeled(
+                    &p,
+                    "Password (optional, memory only)",
+                    field(&form.password, "Leave blank for agent or prompt", theme::BODY, &p)
+                        .key("quick-password")
+                        .secure()
+                        .on_edit(|s: &mut App| &mut s.quick_connect.as_mut().unwrap().password)
+                        .on_submit(|s: &mut App, _| s.submit_quick_connect())
+                        .label("Quick connect password"),
+                )),
         )
         .child(footer);
 
@@ -935,15 +1019,158 @@ fn password_view<'a>(app: &'a App, prompt: &'a PasswordPrompt) -> El {
                 ),
         )
         .child(
-            col().w_full().px(20.0).pb(8.0).child(labeled(
-                &p,
-                "Password",
-                field(&prompt.password, "SSH password", theme::BODY, &p)
-                    .secure()
-                    .on_edit(|s: &mut App| &mut s.password_prompt.as_mut().unwrap().password)
-                    .on_submit(|s: &mut App, _| s.submit_password_prompt())
-                    .label("SSH password"),
-            )),
+            col()
+                .w_full()
+                .px(20.0)
+                .pb(8.0)
+                .gap(10.0)
+                .child(labeled(
+                    &p,
+                    "Password",
+                    field(&prompt.password, "SSH password", theme::BODY, &p)
+                        .secure()
+                        .on_edit(|s: &mut App| &mut s.password_prompt.as_mut().unwrap().password)
+                        .on_submit(|s: &mut App, _| s.submit_password_prompt())
+                        .label("SSH password"),
+                ))
+                .child(password_default_hints(&p, prompt)),
+        )
+        .child(footer);
+    modal_backdrop(&p, panel)
+}
+
+fn password_default_hints<'a>(p: &'a Palette, prompt: &'a PasswordPrompt) -> El {
+    let hints = device_creds::suggest_for_device(&prompt.session, &prompt.target);
+    if hints.is_empty() {
+        return el().size(0.0, 0.0);
+    }
+    let mut chips = row().w_full().gap(6.0).scroll_x().items_center();
+    for cred in hints.into_iter().take(3) {
+        let pw = cred.password.to_string();
+        chips = chips.child(
+            el().key(format!("pw-hint-{}", cred.id))
+                .role("button")
+                .label(format!("Fill {} default password", cred.brand))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(24.0)
+                .px(8.0)
+                .center()
+                .radius(5.0)
+                .fill(p.input)
+                .border(1.0, p.border)
+                .hover_fill(p.card_hover)
+                .on_press(move |s: &mut App| {
+                    if let Some(pm) = s.password_prompt.as_mut() {
+                        pm.password.replace_text(&pw);
+                    }
+                })
+                .child(
+                    text(format!("{} · {}", cred.brand, cred.password_display()))
+                        .font(theme::MONO_TINY)
+                        .color(p.text_secondary),
+                ),
+        );
+    }
+    col()
+        .w_full()
+        .gap(5.0)
+        .child(
+            text("Default credential hints")
+                .font(theme::TINY)
+                .color(p.muted),
+        )
+        .child(chips)
+}
+
+fn workflow_view<'a>(app: &'a App, prompt: &'a WorkflowPrompt) -> El {
+    let p = app.palette();
+    let mut fields = col().w_full().gap(12.0);
+    for (index, param) in prompt.params.iter().enumerate() {
+        let input = field(&param.value, &param.name, theme::BODY, &p)
+            .key(format!("workflow-param-{index}"))
+            .h(36.0)
+            .on_edit(move |s: &mut App| {
+                &mut s.workflow_prompt.as_mut().unwrap().params[index].value
+            })
+            .on_submit(|s: &mut App, _| s.submit_workflow_prompt())
+            .label(format!("Workflow input {}", param.name));
+        fields = fields.child(labeled(&p, &param.name, input));
+    }
+    let footer = row()
+        .w_full()
+        .px(20.0)
+        .py(12.0)
+        .items_center()
+        .justify_between()
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+        .child(
+            text("Fill the placeholders and run the snippet.")
+                .font(theme::SMALL)
+                .color(p.muted)
+                .grow(1.0),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    secondary_button(&p, "Cancel")
+                        .on_press(|s: &mut App| s.cancel_workflow_prompt()),
+                )
+                .child(
+                    primary_button(&p, "Run").on_press(|s: &mut App| s.submit_workflow_prompt()),
+                ),
+        );
+    let panel = col()
+        .key("workflow-panel")
+        .role("dialog")
+        .label("Run parameterized snippet")
+        .w(460.0)
+        .max_w_frac(0.92)
+        .max_h(560.0)
+        .radius(theme::RADIUS_XL)
+        .fill(p.elevated)
+        .border(1.0, p.border_strong)
+        .shadow(18.0, 48.0, Color::BLACK.alpha(0.48))
+        .on_escape(|s: &mut App, _| s.cancel_workflow_prompt())
+        .child(
+            row()
+                .w_full()
+                .px(20.0)
+                .pt(16.0)
+                .pb(12.0)
+                .items_center()
+                .justify_between()
+                .child(
+                    col()
+                        .gap(4.0)
+                        .child(
+                            text(prompt.snippet_name.clone())
+                                .font(theme::TITLE)
+                                .color(p.text),
+                        )
+                        .child(
+                            text(prompt.template.clone())
+                                .font(theme::SMALL)
+                                .color(p.muted)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    icon_button(&p, &icons::CLOSE, "Close (Esc)", false)
+                        .key("workflow-close")
+                        .on_press(|s: &mut App| s.cancel_workflow_prompt()),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .px(20.0)
+                .pb(12.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(fields),
         )
         .child(footer);
     modal_backdrop(&p, panel)

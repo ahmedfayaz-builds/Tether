@@ -9,7 +9,7 @@ use ssh_key::private::{Ed25519Keypair, Ed25519PrivateKey, KeypairData, RsaKeypai
 use ssh_key::{Mpint, PrivateKey};
 use std::path::Path;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::RwLock;
 
 pub const SSH_AGENT_FAILURE: u8 = 5;
@@ -55,25 +55,377 @@ pub fn default_socket_name() -> String {
     }
 }
 
-async fn connect_stream(socket: &str) -> Result<Stream> {
+pub enum AgentStream {
+    Local(Stream),
+    #[cfg(windows)]
+    Pipe(tokio::net::windows::named_pipe::NamedPipeClient),
+    #[cfg(windows)]
+    Legacy(tokio::io::DuplexStream),
+}
+
+impl AsyncRead for AgentStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            AgentStream::Local(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            #[cfg(windows)]
+            AgentStream::Pipe(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            #[cfg(windows)]
+            AgentStream::Legacy(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for AgentStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match &mut *self {
+            AgentStream::Local(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            #[cfg(windows)]
+            AgentStream::Pipe(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            #[cfg(windows)]
+            AgentStream::Legacy(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            AgentStream::Local(s) => std::pin::Pin::new(s).poll_flush(cx),
+            #[cfg(windows)]
+            AgentStream::Pipe(s) => std::pin::Pin::new(s).poll_flush(cx),
+            #[cfg(windows)]
+            AgentStream::Legacy(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            AgentStream::Local(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            #[cfg(windows)]
+            AgentStream::Pipe(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            #[cfg(windows)]
+            AgentStream::Legacy(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+pub const PAGEANT_LEGACY_SOCKET: &str = "pageant-legacy";
+const PAGEANT_MAX_MSGLEN: usize = 8192;
+
+pub fn pageant_copydata_map_name(cookie: u32) -> String {
+    format!("PageantRequest{cookie:08x}")
+}
+
+pub fn encode_copydata_query(payload: &[u8]) -> Result<Vec<u8>> {
+    if payload.is_empty() || payload.len() > PAGEANT_MAX_MSGLEN - 4 {
+        bail!(
+            "Pageant WM_COPYDATA query must be 1..={} bytes",
+            PAGEANT_MAX_MSGLEN - 4
+        );
+    }
+    let mut frame = Vec::with_capacity(payload.len() + 4);
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
+    Ok(frame)
+}
+
+pub fn decode_copydata_response(buffer: &[u8]) -> Result<Vec<u8>> {
+    if buffer.len() < 4 {
+        bail!("Pageant WM_COPYDATA response buffer is too short");
+    }
+    let len = u32::from_be_bytes(buffer[..4].try_into().unwrap()) as usize;
+    if len == 0 || len > PAGEANT_MAX_MSGLEN - 4 {
+        bail!("Pageant WM_COPYDATA response length {len} is out of range");
+    }
+    if buffer.len() < 4 + len {
+        bail!("Pageant WM_COPYDATA response is truncated");
+    }
+    Ok(buffer[4..4 + len].to_vec())
+}
+
+#[cfg(windows)]
+pub fn pageant_copydata_exists() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowA;
+    let class = b"Pageant\0";
+    let title = b"Pageant\0";
+    let hwnd = unsafe { FindWindowA(class.as_ptr(), title.as_ptr()) };
+    !hwnd.is_null()
+}
+
+#[cfg(windows)]
+fn pageant_copydata_query_named(payload: &[u8], map_name: &str) -> Result<Vec<u8>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingA, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowA, SendMessageA, WM_COPYDATA};
+    let frame = encode_copydata_query(payload)?;
+    let class = b"Pageant\0";
+    let title = b"Pageant\0";
+    let hwnd = unsafe { FindWindowA(class.as_ptr(), title.as_ptr()) };
+    if hwnd.is_null() {
+        bail!("Pageant window not found (legacy WM_COPYDATA transport)");
+    }
+    let name = std::ffi::CString::new(map_name).context("invalid Pageant map name")?;
+    let filemap = unsafe {
+        CreateFileMappingA(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            PAGEANT_MAX_MSGLEN as u32,
+            name.as_ptr() as *const u8,
+        )
+    };
+    if filemap.is_null() || filemap == INVALID_HANDLE_VALUE {
+        bail!("cannot create shared mapping {map_name} for Pageant WM_COPYDATA");
+    }
+    let view = unsafe { MapViewOfFile(filemap, FILE_MAP_WRITE, 0, 0, 0) };
+    if view.Value.is_null() {
+        unsafe {
+            CloseHandle(filemap);
+        }
+        bail!("cannot map {map_name} for Pageant WM_COPYDATA");
+    }
+    let outcome = (|| -> Result<Vec<u8>> {
+        unsafe {
+            std::ptr::copy_nonoverlapping(frame.as_ptr(), view.Value as *mut u8, frame.len());
+        }
+        let cds = COPYDATASTRUCT {
+            dwData: 0x804e50ba,
+            cbData: name.as_bytes_with_nul().len() as u32,
+            lpData: name.as_ptr() as *mut std::ffi::c_void,
+        };
+        let response =
+            unsafe { SendMessageA(hwnd, WM_COPYDATA, 0, &cds as *const COPYDATASTRUCT as isize) };
+        if response <= 0 {
+            bail!("Pageant rejected legacy WM_COPYDATA query");
+        }
+        let mut buffer = vec![0u8; PAGEANT_MAX_MSGLEN];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                view.Value as *const u8,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+            );
+        }
+        decode_copydata_response(&buffer)
+    })();
+    unsafe {
+        UnmapViewOfFile(view);
+        CloseHandle(filemap);
+    }
+    outcome
+}
+
+#[cfg(windows)]
+pub fn pageant_copydata_query(payload: &[u8]) -> Result<Vec<u8>> {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    let map_name = pageant_copydata_map_name(unsafe { GetCurrentThreadId() });
+    pageant_copydata_query_named(payload, &map_name)
+}
+
+#[cfg(windows)]
+pub fn pageant_pipe_name() -> Result<String> {
+    use std::ffi::CStr;
+    use windows_sys::Win32::Security::Authentication::Identity::{
+        GetUserNameExA, NameUserPrincipal,
+    };
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectMemory, CRYPTPROTECTMEMORY_BLOCK_SIZE, CRYPTPROTECTMEMORY_CROSS_PROCESS,
+    };
+    use windows_sys::Win32::System::WindowsProgramming::GetUserNameA;
+    let username = unsafe {
+        let mut len = 0u32;
+        let _ = GetUserNameExA(NameUserPrincipal, std::ptr::null_mut(), &mut len);
+        let mut buf = vec![0u8; len.max(1) as usize];
+        let mut ok = GetUserNameExA(NameUserPrincipal, buf.as_mut_ptr(), &mut len);
+        if !ok {
+            let mut len = 0u32;
+            let _ = GetUserNameA(std::ptr::null_mut(), &mut len);
+            buf = vec![0u8; len.max(1) as usize];
+            ok = GetUserNameA(buf.as_mut_ptr(), &mut len) != 0;
+        }
+        if !ok {
+            bail!("cannot determine current Windows username for Pageant pipe");
+        }
+        let name = CStr::from_bytes_until_nul(&buf)
+            .ok()
+            .and_then(|s| s.to_str().ok())
+            .context("invalid Windows username")?;
+        name.split_once('@').map_or(name, |(n, _)| n).to_string()
+    };
+    let input = b"Pageant\0";
+    let crypt_len = (input.len() + 15) / 16 * 16;
+    let mut crypt = [0u8; 32];
+    crypt[..input.len()].copy_from_slice(input);
+    unsafe {
+        let _ = CryptProtectMemory(
+            crypt.as_mut_ptr() as *mut std::ffi::c_void,
+            crypt_len as u32,
+            CRYPTPROTECTMEMORY_CROSS_PROCESS,
+        );
+    }
+    let _ = CRYPTPROTECTMEMORY_BLOCK_SIZE;
+    let mut hasher = Sha256::new();
+    hasher.update((crypt_len as u32).to_be_bytes());
+    hasher.update(&crypt[..crypt_len]);
+    let suffix = hex::encode(hasher.finalize());
+    Ok(format!(r"\\.\pipe\pageant.{username}.{suffix}"))
+}
+
+#[cfg(not(windows))]
+pub fn pageant_pipe_name() -> Result<String> {
+    bail!("Pageant named pipes are only available on Windows")
+}
+
+pub async fn serve_pipe(pipe_name: &str, initial_keys: Vec<PrivateKey>) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let keys = Arc::new(RwLock::new(make_store(initial_keys)?));
+        let mut first = true;
+        loop {
+            let options = {
+                let mut o = ServerOptions::new();
+                o.first_pipe_instance(first);
+                o
+            };
+            let server = options
+                .create(pipe_name)
+                .with_context(|| format!("create agent pipe {pipe_name}"))?;
+            first = false;
+            server.connect().await.context("accept agent pipe client")?;
+            let keys = keys.clone();
+            tokio::spawn(async move {
+                handle_connection(server, keys).await;
+            });
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pipe_name, initial_keys);
+        bail!("Windows named pipe agent server is only available on Windows")
+    }
+}
+
+async fn handle_connection<S>(mut conn: S, keys: Arc<RwLock<Vec<StoredKey>>>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        let frame = match read_frame(&mut conn).await {
+            Ok(f) => f,
+            Err(_) => break,
+        };
+        let req_type = frame[0];
+        let reply = handle_identity_request(req_type, &frame[1..], &keys).await;
+        if write_frame(&mut conn, &reply).await.is_err() {
+            break;
+        }
+    }
+}
+
+fn make_store(initial_keys: Vec<PrivateKey>) -> Result<Vec<StoredKey>> {
+    let mut store = Vec::new();
+    for key in initial_keys {
+        store.push(StoredKey {
+            blob: public_blob(&key)?,
+            comment: key.comment().to_string(),
+            private: key,
+        });
+    }
+    Ok(store)
+}
+
+pub async fn serve_pageant(initial_keys: Vec<PrivateKey>) -> Result<()> {
+    let pipe = pageant_pipe_name()?;
+    serve_pipe(&pipe, initial_keys).await
+}
+
+async fn connect_stream(socket: &str) -> Result<AgentStream> {
+    #[cfg(windows)]
+    if socket == PAGEANT_LEGACY_SOCKET || socket == "pageant-wm" {
+        if !pageant_copydata_exists() {
+            bail!(
+                "Pageant window not found; legacy WM_COPYDATA transport requires Pageant running"
+            );
+        }
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            loop {
+                let len = match server.read_u32().await {
+                    Ok(value) => value as usize,
+                    Err(_) => break,
+                };
+                if len == 0 || len > PAGEANT_MAX_MSGLEN - 4 {
+                    break;
+                }
+                let mut payload = vec![0u8; len];
+                if server.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                let result =
+                    tokio::task::spawn_blocking(move || pageant_copydata_query(&payload)).await;
+                let Ok(Ok(body)) = result else {
+                    break;
+                };
+                if body.is_empty() || body.len() > PAGEANT_MAX_MSGLEN - 4 {
+                    break;
+                }
+                if server.write_u32(body.len() as u32).await.is_err() {
+                    break;
+                }
+                if server.write_all(&body).await.is_err() {
+                    break;
+                }
+                let _ = server.flush().await;
+            }
+        });
+        return Ok(AgentStream::Legacy(client));
+    }
+    #[cfg(windows)]
+    if socket.starts_with(r"\\.\pipe\") {
+        let stream = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(socket)
+            .with_context(|| format!("connect to agent pipe {socket}"))?;
+        return Ok(AgentStream::Pipe(stream));
+    }
     if GenericNamespaced::is_supported() {
         let name = socket
             .to_ns_name::<GenericNamespaced>()
             .map_err(|e| anyhow!("bad agent socket name: {e}"))?;
-        Stream::connect(name)
-            .await
-            .context("connect to agent socket")
+        Ok(AgentStream::Local(
+            Stream::connect(name)
+                .await
+                .context("connect to agent socket")?,
+        ))
     } else {
         let name = socket
             .to_fs_name::<GenericFilePath>()
             .map_err(|e| anyhow!("bad agent socket path: {e}"))?;
-        Stream::connect(name)
-            .await
-            .context("connect to agent socket")
+        Ok(AgentStream::Local(
+            Stream::connect(name)
+                .await
+                .context("connect to agent socket")?,
+        ))
     }
 }
 
-pub async fn connect_agent_stream(socket: &str) -> Result<Stream> {
+pub async fn connect_agent_stream(socket: &str) -> Result<AgentStream> {
     connect_stream(socket).await
 }
 
@@ -335,31 +687,12 @@ pub async fn serve(socket: &str, initial_keys: Vec<PrivateKey>) -> Result<()> {
         .name(name)
         .create_tokio()
         .context("bind agent socket")?;
-    let mut store = Vec::new();
-    for key in initial_keys {
-        store.push(StoredKey {
-            blob: public_blob(&key)?,
-            comment: key.comment().to_string(),
-            private: key,
-        });
-    }
-    let keys = Arc::new(RwLock::new(store));
+    let keys = Arc::new(RwLock::new(make_store(initial_keys)?));
     loop {
         let conn = listener.accept().await.context("accept agent connection")?;
         let keys = keys.clone();
         tokio::spawn(async move {
-            let mut conn = conn;
-            loop {
-                let frame = match read_frame(&mut conn).await {
-                    Ok(f) => f,
-                    Err(_) => break,
-                };
-                let req_type = frame[0];
-                let reply = handle_identity_request(req_type, &frame[1..], &keys).await;
-                if write_frame(&mut conn, &reply).await.is_err() {
-                    break;
-                }
-            }
+            handle_connection(conn, keys).await;
         });
     }
 }
@@ -482,6 +815,77 @@ mod tests {
         .unwrap();
         remove_identity(&socket, &ids[0].blob).await.unwrap();
         assert!(list_identities(&socket).await.unwrap().is_empty());
+        server.abort();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copydata_frame_encoding_and_response_validation() {
+        assert_eq!(
+            pageant_copydata_map_name(0x1a2b3c4d),
+            "PageantRequest1a2b3c4d"
+        );
+        let frame = encode_copydata_query(b"\x0bhello").unwrap();
+        assert_eq!(&frame[..4], &[0, 0, 0, 6]);
+        assert_eq!(decode_copydata_response(&frame).unwrap(), b"\x0bhello");
+        assert!(encode_copydata_query(&[]).is_err());
+        assert!(encode_copydata_query(&vec![1u8; PAGEANT_MAX_MSGLEN - 3]).is_err());
+        assert!(decode_copydata_response(&[0, 0, 0, 0]).is_err());
+        assert!(decode_copydata_response(&[0, 0, 0, 10, 1, 2]).is_err());
+        let mut oversized = vec![0u8; PAGEANT_MAX_MSGLEN];
+        oversized[0] = 0xff;
+        assert!(decode_copydata_response(&oversized).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pageant_pipe_name_has_expected_shape() {
+        let name = pageant_pipe_name().unwrap();
+        assert!(name.starts_with(r"\\.\pipe\pageant."));
+        let rest = name.strip_prefix(r"\\.\pipe\pageant.").unwrap();
+        let (user, suffix) = rest.rsplit_once('.').unwrap();
+        assert!(!user.is_empty());
+        assert_eq!(suffix.len(), 64);
+        assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(!name[9..].contains('\\'));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pageant_pipe_serves_identity_and_sign() {
+        let pipe = format!(
+            r"\\.\pipe\tether-agent-pipe-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let key = crate::ppk::generate_key("ed25519", 0, "pageant-test").unwrap();
+        let pubkey = key.public_key().clone();
+        let pipe_for_server = pipe.clone();
+        let server = tokio::spawn(async move { serve_pipe(&pipe_for_server, vec![key]).await });
+        let mut ids = Vec::new();
+        for _ in 0..40 {
+            if let Ok(found) = list_identities(&pipe).await {
+                ids = found;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].comment, "pageant-test");
+        let data = b"pageant sign";
+        let sig_blob = sign(&pipe, &ids[0].blob, data, 0).await.unwrap();
+        let mut pos = 0usize;
+        let alg = read_string(&sig_blob, &mut pos).unwrap();
+        let sig_bytes = read_string(&sig_blob, &mut pos).unwrap();
+        assert_eq!(alg, b"ssh-ed25519");
+        let sig = ssh_key::Signature::new(ssh_key::Algorithm::Ed25519, sig_bytes).unwrap();
+        <ssh_key::PublicKey as signature::Verifier<ssh_key::Signature>>::verify(
+            &pubkey, data, &sig,
+        )
+        .unwrap();
         server.abort();
     }
 }

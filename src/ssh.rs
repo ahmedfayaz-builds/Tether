@@ -2333,6 +2333,51 @@ impl SftpClient {
         Ok(total)
     }
 
+    pub async fn read_file(&self, remote: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        crate::editor::validate_remote_path(remote)?;
+        let mut file = self
+            .sftp
+            .open(remote.to_string())
+            .await
+            .map_err(|e| anyhow!("open remote {remote}: {e}"))?;
+        let mut data = Vec::new();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .await
+                .with_context(|| format!("read remote {remote}"))?;
+            if n == 0 {
+                break;
+            }
+            if data.len() + n > max_bytes {
+                bail!("remote file {remote} exceeds {max_bytes} byte limit");
+            }
+            data.extend_from_slice(&buf[..n]);
+        }
+        Ok(data)
+    }
+
+    pub async fn write_file(&self, remote: &str, data: &[u8]) -> Result<u64> {
+        crate::editor::validate_remote_path(remote)?;
+        let mut out = self
+            .sftp
+            .open_with_flags(
+                remote.to_string(),
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+            )
+            .await
+            .map_err(|e| anyhow!("open remote {remote}: {e}"))?;
+        out.write_all(data)
+            .await
+            .map_err(|e| anyhow!("write remote {remote}: {e}"))?;
+        out.flush()
+            .await
+            .map_err(|e| anyhow!("flush remote {remote}: {e}"))?;
+        let _ = out.shutdown().await;
+        Ok(data.len() as u64)
+    }
+
     pub async fn mkdir(&self, remote: &str) -> Result<()> {
         self.sftp
             .create_dir(remote.to_string())

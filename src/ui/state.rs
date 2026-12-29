@@ -3,9 +3,12 @@ use crate::config::{
     AppConfig, AuthMethod as ConfigAuth, ConfigStore, MacroProfile, SessionProfile,
     TunnelKind as ConfigTunnelKind, TunnelProfile,
 };
+use crate::device_creds::{self, DeviceCategory};
 use crate::diag::{self, PortResult};
+use crate::editor::{self, EditTarget, TextDocument};
 use crate::integrations::{self, ExternalKind};
 use crate::known_hosts::{KnownHostEntry, KnownHosts};
+use crate::netscan::{self, DiscoveredHost};
 use crate::ppk::{self, PpkSaveOptions};
 use crate::ssh::{
     self, ConnectOptions, EventSink, HostKeyMode, SessionCommand, SftpClient, SftpEntry,
@@ -33,6 +36,7 @@ pub enum Protocol {
     Serial,
     Local,
     Telnet,
+    Scanner,
     Keys,
     Settings,
 }
@@ -45,6 +49,7 @@ impl Protocol {
             Self::Serial => "Serial",
             Self::Local => "Local",
             Self::Telnet => "Telnet",
+            Self::Scanner => "Scanner",
             Self::Keys => "Keys",
             Self::Settings => "Settings",
         }
@@ -57,6 +62,7 @@ impl Protocol {
             Self::Serial => "SER",
             Self::Local => "LOC",
             Self::Telnet => "TEL",
+            Self::Scanner => "NET",
             Self::Keys => "KEY",
             Self::Settings => "SET",
         }
@@ -66,6 +72,7 @@ impl Protocol {
         match self {
             Self::Serial => &icons::USB,
             Self::Local => &icons::TERMINAL,
+            Self::Scanner => &icons::RADAR,
             Self::Keys => &icons::KEY,
             Self::Settings => &icons::SLIDERS,
             Self::Sftp => &icons::FOLDER,
@@ -96,6 +103,7 @@ impl Status {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarSection {
     Hosts,
+    Scanner,
     Sftp,
     Tunnels,
     Keys,
@@ -104,8 +112,9 @@ pub enum SidebarSection {
 }
 
 impl SidebarSection {
-    pub const ALL: [SidebarSection; 6] = [
+    pub const ALL: [SidebarSection; 7] = [
         SidebarSection::Hosts,
+        SidebarSection::Scanner,
         SidebarSection::Sftp,
         SidebarSection::Tunnels,
         SidebarSection::Keys,
@@ -116,6 +125,7 @@ impl SidebarSection {
     pub fn label(self) -> &'static str {
         match self {
             Self::Hosts => "Hosts",
+            Self::Scanner => "Scanner",
             Self::Sftp => "SFTP",
             Self::Tunnels => "Tunnels",
             Self::Keys => "Keychain",
@@ -127,6 +137,7 @@ impl SidebarSection {
     pub fn icon(self) -> &'static Icon {
         match self {
             Self::Hosts => &icons::SERVER,
+            Self::Scanner => &icons::RADAR,
             Self::Sftp => &icons::FOLDER,
             Self::Tunnels => &icons::TUNNEL,
             Self::Keys => &icons::KEY,
@@ -365,8 +376,15 @@ fn compress_home(path: &str) -> String {
 pub enum TabKind {
     Terminal,
     Sftp,
+    Scanner,
     Keys,
     Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScannerViewTab {
+    Scan,
+    Credentials,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -572,6 +590,124 @@ impl UiTab {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct CommandBlock {
+    pub command: String,
+    pub output: String,
+    pub finished: bool,
+    pub exit_code: Option<i32>,
+}
+
+impl CommandBlock {
+    pub fn output_lines(&self) -> Vec<String> {
+        let text = self.output.trim_end_matches('\n');
+        if text.is_empty() {
+            Vec::new()
+        } else {
+            text.lines().map(|line| line.to_string()).collect()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockParseState {
+    Ground,
+    Escape,
+    Charset,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+enum BlockEvent {
+    CommandFinished { exit_code: Option<i32> },
+}
+
+#[derive(Debug)]
+struct BlockOutputParser {
+    state: BlockParseState,
+    osc: String,
+}
+
+impl Default for BlockOutputParser {
+    fn default() -> Self {
+        Self {
+            state: BlockParseState::Ground,
+            osc: String::new(),
+        }
+    }
+}
+
+impl BlockOutputParser {
+    fn push(&mut self, input: &str) -> (String, Vec<BlockEvent>) {
+        let mut out = String::with_capacity(input.len());
+        let mut events = Vec::new();
+        for ch in input.chars() {
+            match self.state {
+                BlockParseState::Ground => {
+                    if ch == '\x1b' {
+                        self.state = BlockParseState::Escape;
+                    } else if ch != '\r' {
+                        out.push(ch);
+                    }
+                }
+                BlockParseState::Escape => match ch {
+                    ']' => {
+                        self.osc.clear();
+                        self.state = BlockParseState::Osc;
+                    }
+                    '[' => self.state = BlockParseState::Csi,
+                    '(' | ')' | '*' | '+' | '#' | '%' => self.state = BlockParseState::Charset,
+                    _ => self.state = BlockParseState::Ground,
+                },
+                BlockParseState::Charset => self.state = BlockParseState::Ground,
+                BlockParseState::Csi => {
+                    if ('@'..='~').contains(&ch) {
+                        self.state = BlockParseState::Ground;
+                    }
+                }
+                BlockParseState::Osc => {
+                    if ch == '\x07' || ch == '\n' {
+                        Self::dispatch_osc(&self.osc, &mut events);
+                        self.osc.clear();
+                        self.state = BlockParseState::Ground;
+                    } else if ch == '\x1b' {
+                        self.state = BlockParseState::OscEsc;
+                    } else {
+                        self.osc.push(ch);
+                    }
+                }
+                BlockParseState::OscEsc => {
+                    if ch == '\\' {
+                        Self::dispatch_osc(&self.osc, &mut events);
+                        self.osc.clear();
+                        self.state = BlockParseState::Ground;
+                    } else {
+                        self.osc.push('\x1b');
+                        self.osc.push(ch);
+                        self.state = BlockParseState::Osc;
+                    }
+                }
+            }
+        }
+        (out, events)
+    }
+
+    fn dispatch_osc(osc: &str, events: &mut Vec<BlockEvent>) {
+        let fields: Vec<&str> = osc.split(';').collect();
+        if !matches!(fields.first().copied(), Some("133") | Some("633")) {
+            return;
+        }
+        if fields.get(1).copied() != Some("D") {
+            return;
+        }
+        let exit_code = fields
+            .get(2)
+            .and_then(|value| value.trim().parse::<i32>().ok());
+        events.push(BlockEvent::CommandFinished { exit_code });
+    }
+}
+
 pub struct TerminalPane {
     pub user: String,
     pub host: String,
@@ -586,6 +722,10 @@ pub struct TerminalPane {
     pub rows: u16,
     pub font_size: u16,
     pub pane_id: u64,
+    pub command_blocks: Vec<CommandBlock>,
+    pub selected_block: Option<usize>,
+    pub show_blocks: bool,
+    block_parser: BlockOutputParser,
 }
 
 impl TerminalPane {
@@ -622,6 +762,10 @@ impl TerminalPane {
             rows: rows as u16,
             font_size: font_size.clamp(10, 24),
             pane_id: 0,
+            command_blocks: Vec::new(),
+            selected_block: None,
+            show_blocks: false,
+            block_parser: BlockOutputParser::default(),
         }
     }
 
@@ -636,6 +780,71 @@ impl TerminalPane {
 
     pub fn feed_text(&mut self, text: &str) {
         self.vt.feed(text.as_bytes());
+    }
+
+    pub fn begin_block(&mut self, command: &str) {
+        if let Some(last) = self.command_blocks.last_mut() {
+            last.finished = true;
+        }
+        self.command_blocks.push(CommandBlock {
+            command: command.trim().to_string(),
+            output: String::new(),
+            finished: false,
+            exit_code: None,
+        });
+        if self.command_blocks.len() > 500 {
+            self.command_blocks.drain(..100);
+        }
+        self.selected_block = Some(self.command_blocks.len() - 1);
+    }
+
+    pub fn append_block_output(&mut self, data: &[u8]) {
+        let text = String::from_utf8_lossy(data);
+        let (clean, events) = self.block_parser.push(&text);
+        let Some(block) = self.command_blocks.last_mut() else {
+            return;
+        };
+        if !block.finished && !clean.is_empty() {
+            block.output.push_str(&clean);
+        }
+        for event in events {
+            match event {
+                BlockEvent::CommandFinished { exit_code } => {
+                    block.exit_code = exit_code;
+                    block.finished = true;
+                }
+            }
+        }
+    }
+
+    pub fn finish_block(&mut self) {
+        if let Some(block) = self.command_blocks.last_mut() {
+            block.finished = true;
+        }
+    }
+
+    pub fn select_prev_block(&mut self) {
+        if self.command_blocks.is_empty() {
+            self.selected_block = None;
+            return;
+        }
+        self.selected_block = Some(match self.selected_block {
+            Some(index) if index > 0 => (index - 1).min(self.command_blocks.len() - 1),
+            Some(index) => index.min(self.command_blocks.len() - 1),
+            None => self.command_blocks.len() - 1,
+        });
+    }
+
+    pub fn select_next_block(&mut self) {
+        if self.command_blocks.is_empty() {
+            self.selected_block = None;
+            return;
+        }
+        let last = self.command_blocks.len() - 1;
+        self.selected_block = Some(match self.selected_block {
+            Some(index) => (index + 1).min(last),
+            None => last,
+        });
     }
 }
 
@@ -835,6 +1044,88 @@ pub struct MacroItem {
     pub command: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowPlaceholder {
+    pub name: String,
+    pub default: String,
+}
+
+pub struct WorkflowParam {
+    pub name: String,
+    pub value: TextEdit,
+}
+
+pub struct WorkflowPrompt {
+    pub snippet_name: String,
+    pub template: String,
+    pub params: Vec<WorkflowParam>,
+    pub error: Option<String>,
+}
+
+pub fn extract_placeholders(template: &str) -> Vec<WorkflowPlaceholder> {
+    let mut out: Vec<WorkflowPlaceholder> = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        let raw = after[..end].trim();
+        let (name, default) = match raw.split_once('=') {
+            Some((name, default)) => (name.trim(), default.trim()),
+            None => (raw, ""),
+        };
+        let valid = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if valid && !out.iter().any(|p| p.name == name) {
+            out.push(WorkflowPlaceholder {
+                name: name.to_string(),
+                default: default.to_string(),
+            });
+        }
+        rest = &after[end + 2..];
+    }
+    out
+}
+
+pub fn render_workflow_template(template: &str, values: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let raw = after[..end].trim();
+        let (name, default) = match raw.split_once('=') {
+            Some((name, default)) => (name.trim(), default.trim()),
+            None => (raw, ""),
+        };
+        let valid = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if valid {
+            if let Some(value) = values.get(name).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                out.push_str(value);
+            } else if !default.is_empty() {
+                out.push_str(default);
+            } else {
+                out.push_str(&rest[start..start + 2 + end + 2]);
+            }
+        } else {
+            out.push_str(&rest[start..start + 2 + end + 2]);
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsCategory {
     Appearance,
@@ -983,6 +1274,8 @@ pub struct ProfileForm {
     pub inherit_theme: bool,
     pub protocol: Protocol,
     pub baud: TextEdit,
+    pub preset_query: TextEdit,
+    pub preset_password: Option<String>,
     pub error: Option<String>,
 }
 
@@ -1013,6 +1306,8 @@ impl ProfileForm {
             inherit_theme: s.inherit_theme,
             protocol: s.protocol,
             baud: TextEdit::new(s.baud.to_string()),
+            preset_query: TextEdit::default(),
+            preset_password: None,
             error: None,
         }
     }
@@ -1037,6 +1332,7 @@ pub struct QuickConnectForm {
     pub target: TextEdit,
     pub user: TextEdit,
     pub port: TextEdit,
+    pub password: TextEdit,
     pub error: Option<String>,
 }
 
@@ -1046,6 +1342,7 @@ impl QuickConnectForm {
             target: TextEdit::default(),
             user: TextEdit::default(),
             port: TextEdit::new("22"),
+            password: TextEdit::default(),
             error: None,
         }
     }
@@ -1113,6 +1410,38 @@ pub struct KeyboardAnswerField {
     pub value: TextEdit,
 }
 
+pub struct EditorState {
+    pub doc: TextDocument,
+    pub buffer: TextEdit,
+    pub profile: Option<SessionProfile>,
+    pub saving: bool,
+    pub error: Option<String>,
+    pub status: String,
+}
+
+impl EditorState {
+    pub fn new(doc: TextDocument, profile: Option<SessionProfile>) -> Self {
+        let mut buffer = TextEdit::default();
+        buffer.replace_text(&doc.content);
+        Self {
+            status: if matches!(doc.target, EditTarget::Remote(_)) {
+                "Remote file".into()
+            } else {
+                "Local file".into()
+            },
+            doc,
+            buffer,
+            profile,
+            saving: false,
+            error: None,
+        }
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.doc.is_dirty_with(&self.buffer.text)
+    }
+}
+
 pub struct KeyboardPromptState {
     pub session: String,
     pub name: String,
@@ -1144,6 +1473,9 @@ pub enum PaletteAction {
     NewProfile,
     OpenSftp,
     OpenSftpTab,
+    OpenScanner,
+    OpenCredentials,
+    OpenWebsite,
     OpenTunnels,
     OpenKeys,
     OpenSettings,
@@ -1156,6 +1488,7 @@ pub enum PaletteAction {
     LaunchX11,
     LaunchRdp,
     LaunchVnc,
+    ToggleXServer,
 }
 
 #[derive(Clone, Debug)]
@@ -1173,7 +1506,14 @@ enum AppEvent {
     Sftp(u64, SftpResult),
     Tunnel(u32, Result<String, String>),
     Agent(Result<Vec<AgentIdentity>, String>),
+    EditorOpened(Result<(TextDocument, Option<SessionProfile>), String>),
+    XServer(String),
+    EditorSaved {
+        content: String,
+        result: Result<TextDocument, String>,
+    },
     Scan(Vec<PortResult>),
+    NetScan(Result<Vec<DiscoveredHost>, String>),
     External(Result<String, String>),
     KeyboardChallenge(
         ssh::KeyboardChallenge,
@@ -1242,6 +1582,11 @@ pub struct App {
     /// Tab id waiting for the user to confirm closing it (Settings > Confirm tab close).
     pub pending_close: Option<u64>,
     pub keyboard_prompt: Option<KeyboardPromptState>,
+    pub workflow_prompt: Option<WorkflowPrompt>,
+    pub editor: Option<EditorState>,
+    pub editor_loading: bool,
+    pub xserver_stop: Option<tokio::sync::oneshot::Sender<()>>,
+    pub xserver_status: String,
     pub vault: Option<Vault>,
     pub vault_path: PathBuf,
     pub vault_passphrase: Option<String>,
@@ -1258,6 +1603,18 @@ pub struct App {
     pub scan_ports: TextEdit,
     pub scan_results: Vec<PortResult>,
     pub scan_running: bool,
+    pub scanner_tab: ScannerViewTab,
+    pub netscan_target: TextEdit,
+    pub netscan_ports: TextEdit,
+    pub netscan_hosts: Vec<DiscoveredHost>,
+    pub netscan_running: bool,
+    pub netscan_error: Option<String>,
+    pub netscan_last: String,
+    pub netscan_selected_ip: Option<String>,
+    pub cred_query: TextEdit,
+    pub cred_category: Option<DeviceCategory>,
+    pub cred_target_host: TextEdit,
+    ephemeral_passwords: HashMap<String, String>,
     pub wol_mac: TextEdit,
     pub wol_target: TextEdit,
     pub history: Vec<String>,
@@ -1400,6 +1757,11 @@ impl App {
             password_prompt: None,
             pending_close: None,
             keyboard_prompt: None,
+            workflow_prompt: None,
+            editor: None,
+            editor_loading: false,
+            xserver_stop: None,
+            xserver_status: "Stopped".into(),
             vault: None,
             vault_path: Vault::default_path(),
             vault_passphrase: None,
@@ -1416,6 +1778,20 @@ impl App {
             scan_ports: TextEdit::new("22,80,443"),
             scan_results: Vec::new(),
             scan_running: false,
+            scanner_tab: ScannerViewTab::Scan,
+            netscan_target: TextEdit::new(
+                netscan::detect_local_subnet().unwrap_or_else(|| "192.168.1.0/24".into()),
+            ),
+            netscan_ports: TextEdit::new("22,23,80,443,8080,8291,3389,5900"),
+            netscan_hosts: Vec::new(),
+            netscan_running: false,
+            netscan_error: None,
+            netscan_last: "Never".into(),
+            netscan_selected_ip: None,
+            cred_query: TextEdit::default(),
+            cred_category: None,
+            cred_target_host: TextEdit::default(),
+            ephemeral_passwords: HashMap::new(),
             wol_mac: TextEdit::default(),
             wol_target: TextEdit::default(),
             history: Vec::new(),
@@ -1545,6 +1921,8 @@ impl App {
             }
             "keys" => self.open_keys_tab(),
             "sftp-tab" => self.open_sftp_tab(),
+            "scanner" => self.open_scanner_tab(),
+            "credentials" => self.open_credentials_tab(),
             "tunnels" => {
                 self.drawer_open = true;
                 self.drawer_tab = DrawerTab::Tunnels;
@@ -1671,6 +2049,315 @@ impl App {
         self.active_tab = self.tabs.len() - 1;
     }
 
+    pub fn open_scanner_tab(&mut self) {
+        self.scanner_tab = ScannerViewTab::Scan;
+        self.open_or_focus_scanner_tab();
+    }
+
+    pub fn open_credentials_tab(&mut self) {
+        self.scanner_tab = ScannerViewTab::Credentials;
+        self.open_or_focus_scanner_tab();
+    }
+
+    fn open_or_focus_scanner_tab(&mut self) {
+        if let Some(index) = self.tabs.iter().position(|t| t.kind == TabKind::Scanner) {
+            self.active_tab = index;
+            return;
+        }
+        self.tabs.push(UiTab {
+            id: self.next_id,
+            title: "Scanner".into(),
+            subtitle: "Network discovery · MAC OUI · default credentials".into(),
+            protocol: Protocol::Scanner,
+            status: Status::Idle,
+            kind: TabKind::Scanner,
+            panes: Vec::new(),
+            layout: None,
+            active_pane: 0,
+            profile: None,
+        });
+        self.next_id += 1;
+        self.active_tab = self.tabs.len() - 1;
+    }
+
+    pub fn open_external_url(&mut self, url: &str) {
+        let url = url.trim().to_string();
+        let event_tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                runtime
+                    .block_on(integrations::open_url(&url))
+                    .map_err(|e| e.to_string())
+            })();
+            let _ = event_tx.send(AppEvent::External(result));
+            if let Some(wake) = &waker {
+                wake();
+            }
+        });
+    }
+
+    pub fn detect_netscan_subnet(&mut self) {
+        if let Some(subnet) = netscan::detect_local_subnet() {
+            self.netscan_target.replace_text(subnet.clone());
+            self.toast(format!("Detected subnet {subnet}"), ToastTone::Info);
+        } else {
+            self.toast("Could not auto-detect local subnet", ToastTone::Info);
+        }
+    }
+
+    pub fn start_network_scan(&mut self) {
+        if self.netscan_running {
+            return;
+        }
+        let spec = self.netscan_target.text.trim().to_string();
+        if spec.is_empty() {
+            self.netscan_error = Some("Enter a subnet CIDR, IP range, or IP".into());
+            return;
+        }
+        let targets = match netscan::parse_ip_targets(&spec) {
+            Ok(t) => t,
+            Err(err) => {
+                self.netscan_error = Some(err.to_string());
+                self.toast(format!("Invalid target: {err}"), ToastTone::Error);
+                return;
+            }
+        };
+        let ports_text = self.netscan_ports.text.trim();
+        let ports = if ports_text.is_empty() {
+            netscan::DEFAULT_SCAN_PORTS.to_vec()
+        } else {
+            match diag::parse_ports(ports_text) {
+                Ok(p) => p,
+                Err(err) => {
+                    self.netscan_error = Some(err.to_string());
+                    self.toast(format!("Invalid ports: {err}"), ToastTone::Error);
+                    return;
+                }
+            }
+        };
+        self.netscan_running = true;
+        self.netscan_error = None;
+        self.netscan_hosts.clear();
+        self.netscan_last = "Scanning…".into();
+        let event_tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<Vec<DiscoveredHost>, String> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                Ok(runtime.block_on(netscan::scan_network(&targets, &ports, 350)))
+            })();
+            let _ = event_tx.send(AppEvent::NetScan(result));
+            if let Some(wake) = &waker {
+                wake();
+            }
+        });
+    }
+
+    pub fn connect_host_direct(
+        &mut self,
+        host: &str,
+        port: u16,
+        protocol: Protocol,
+        user: &str,
+        password: Option<String>,
+    ) {
+        let host = host.trim();
+        if host.is_empty() {
+            self.toast("Enter a host or IP to connect", ToastTone::Info);
+            return;
+        }
+        let user = if user.trim().is_empty() {
+            "root"
+        } else {
+            user.trim()
+        };
+        let port = if port == 0 {
+            if protocol == Protocol::Telnet {
+                23
+            } else {
+                22
+            }
+        } else {
+            port
+        };
+        let name = format!("{user}@{host}:{port}");
+        let session = Session {
+            id: name.clone(),
+            name: name.clone(),
+            user: user.to_string(),
+            host: host.to_string(),
+            port,
+            folder: "Discovered".into(),
+            tags: Vec::new(),
+            protocol,
+            status: Status::Connecting,
+            last_used: "Just now".into(),
+            auth: if password.is_some() {
+                "Password".into()
+            } else {
+                "SSH agent".into()
+            },
+            ..Default::default()
+        };
+        let tab_id = self.alloc_id();
+        let pane_id = self.alloc_id();
+        let terminal = self.make_terminal(&session, pane_id);
+        self.tabs.push(UiTab {
+            id: tab_id,
+            title: name.clone(),
+            subtitle: session.endpoint(),
+            protocol,
+            status: Status::Connecting,
+            kind: TabKind::Terminal,
+            panes: vec![terminal],
+            layout: Some(PaneNode::Leaf(pane_id)),
+            active_pane: pane_id,
+            profile: Some(session.to_profile()),
+        });
+        self.active_tab = self.tabs.len() - 1;
+        let index = self.active_tab;
+        self.start_session(index, session, password);
+        self.toast(format!("Connecting to {name}"), ToastTone::Info);
+    }
+
+    pub fn connect_discovered_host(&mut self, ip: &str, port: u16, cred_id: Option<&str>) {
+        if let Some(cred) = cred_id.and_then(device_creds::find_by_id) {
+            self.connect_with_credential(cred.id, ip);
+            return;
+        }
+        let mut form = QuickConnectForm::new();
+        form.target.replace_text(ip);
+        form.port.replace_text(port.to_string());
+        self.quick_connect = Some(form);
+    }
+
+    pub fn save_discovered_host_profile(&mut self, host: &DiscoveredHost, cred_id: Option<&str>) {
+        let mut form = ProfileForm::blank();
+        let label = if host.vendor != "Unknown" {
+            format!("{} ({})", host.vendor, host.ip)
+        } else {
+            host.ip.clone()
+        };
+        form.name.replace_text(label);
+        form.host.replace_text(&host.ip);
+        form.folder.replace_text("Discovered");
+        if host.open_ports.contains(&22) {
+            form.protocol = Protocol::Ssh;
+            form.port.replace_text("22");
+        } else if host.open_ports.contains(&23) {
+            form.protocol = Protocol::Telnet;
+            form.port.replace_text("23");
+        }
+        self.profile = Some(form);
+        if let Some(id) = cred_id {
+            self.apply_credential_to_profile_form(id);
+        }
+    }
+
+    pub fn apply_credential_to_profile_form(&mut self, cred_id: &str) {
+        let Some(cred) = device_creds::find_by_id(cred_id) else {
+            return;
+        };
+        if let Some(form) = self.profile.as_mut() {
+            form.user.replace_text(cred.username);
+            form.protocol = if cred.protocol.eq_ignore_ascii_case("telnet") {
+                Protocol::Telnet
+            } else {
+                Protocol::Ssh
+            };
+            let port_str = if form.protocol == Protocol::Telnet {
+                "23".to_string()
+            } else if cred.protocol.eq_ignore_ascii_case("ssh") {
+                cred.port.to_string()
+            } else {
+                "22".to_string()
+            };
+            form.port.replace_text(&port_str);
+            form.auth = "Password".into();
+            form.preset_password = Some(cred.password.to_string());
+        }
+        self.toast(
+            format!(
+                "Applied {} {} default (password stays in memory only)",
+                cred.brand, cred.model
+            ),
+            ToastTone::Info,
+        );
+    }
+
+    pub fn open_profile_with_credential(&mut self, cred_id: &str, host: Option<&str>) {
+        let Some(cred) = device_creds::find_by_id(cred_id) else {
+            return;
+        };
+        let mut form = ProfileForm::blank();
+        form.name.replace_text(cred.display_title());
+        form.folder.replace_text(cred.category.label());
+        if let Some(h) = host.filter(|h| !h.trim().is_empty()) {
+            form.host.replace_text(h.trim());
+        }
+        self.profile = Some(form);
+        self.apply_credential_to_profile_form(cred_id);
+    }
+
+    pub fn open_quick_connect_with_credential(&mut self, cred_id: &str, host: Option<&str>) {
+        let Some(cred) = device_creds::find_by_id(cred_id) else {
+            return;
+        };
+        let mut form = QuickConnectForm::new();
+        if let Some(h) = host.filter(|h| !h.trim().is_empty()) {
+            form.target.replace_text(h.trim());
+        }
+        form.user.replace_text(cred.username);
+        let port = if cred.protocol.eq_ignore_ascii_case("ssh")
+            || cred.protocol.eq_ignore_ascii_case("telnet")
+        {
+            cred.port
+        } else {
+            22
+        };
+        form.port.replace_text(port.to_string());
+        form.password.replace_text(cred.password);
+        self.quick_connect = Some(form);
+    }
+
+    pub fn connect_with_credential(&mut self, cred_id: &str, host: &str) {
+        let Some(cred) = device_creds::find_by_id(cred_id) else {
+            return;
+        };
+        let host = host.trim();
+        if host.is_empty() {
+            self.open_quick_connect_with_credential(cred_id, None);
+            return;
+        }
+        let protocol = if cred.protocol.eq_ignore_ascii_case("telnet") {
+            Protocol::Telnet
+        } else {
+            Protocol::Ssh
+        };
+        let port = if cred.protocol.eq_ignore_ascii_case("ssh")
+            || cred.protocol.eq_ignore_ascii_case("telnet")
+        {
+            cred.port
+        } else {
+            22
+        };
+        self.connect_host_direct(
+            host,
+            port,
+            protocol,
+            cred.username,
+            Some(cred.password.to_string()),
+        );
+    }
+
     pub fn open_sftp_tab(&mut self) {
         if let Some(index) = self.tabs.iter().position(|t| t.kind == TabKind::Sftp) {
             self.active_tab = index;
@@ -1735,6 +2422,205 @@ impl App {
         } else {
             format!("/{}", self.sftp_remote.path.join("/"))
         }
+    }
+
+    pub fn toggle_xserver(&mut self) {
+        if let Some(stop) = self.xserver_stop.take() {
+            let _ = stop.send(());
+            self.xserver_status = "Stopped".into();
+            self.toast("Embedded X11 server stopped", ToastTone::Info);
+            return;
+        }
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let event_tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+        self.xserver_stop = Some(stop_tx);
+        self.xserver_status = "Starting 127.0.0.1:6000 (:0)...".into();
+        std::thread::spawn(move || {
+            let event_tx_inner = event_tx.clone();
+            let waker_inner = waker.clone();
+            let result = (|| -> Result<String, String> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                runtime.block_on(async move {
+                    let server = crate::xserver::X11Server::bind("127.0.0.1:6000", 0, 1280, 800)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let addr = server.local_addr().map_err(|e| e.to_string())?;
+                    let _ = event_tx_inner.send(AppEvent::XServer(format!(
+                        "Listening on {addr} (DISPLAY=:0)"
+                    )));
+                    if let Some(wake) = &waker_inner {
+                        wake();
+                    }
+                    server.serve(stop_rx).await.map_err(|e| e.to_string())?;
+                    Ok("Stopped".into())
+                })
+            })();
+            let message = match result {
+                Ok(message) => message,
+                Err(error) => format!("X11 server error: {error}"),
+            };
+            let _ = event_tx.send(AppEvent::XServer(message));
+            if let Some(wake) = &waker {
+                wake();
+            }
+        });
+    }
+
+    pub fn open_local_editor(&mut self, path: PathBuf) {
+        match editor::open_local(&path) {
+            Ok(doc) => {
+                let label = doc.label();
+                self.editor = Some(EditorState::new(doc, None));
+                self.toast(format!("Editing {label}"), ToastTone::Info);
+            }
+            Err(error) => self.toast(format!("Editor: {error}"), ToastTone::Error),
+        }
+    }
+
+    pub fn edit_selected_local(&mut self) {
+        let Some(name) = self.sftp_local.selected.clone() else {
+            return;
+        };
+        let base = dirs::home_dir().unwrap_or_default();
+        let mut path = self
+            .sftp_local
+            .path
+            .iter()
+            .fold(base, |acc, part| acc.join(part));
+        path.push(name);
+        self.open_local_editor(path);
+    }
+
+    pub fn edit_selected_remote(&mut self) {
+        let Some(name) = self.sftp_remote.selected.clone() else {
+            return;
+        };
+        let Some((_tab_id, profile)) = self.active_sftp_tab() else {
+            self.toast("Open a host session to edit remote files", ToastTone::Error);
+            return;
+        };
+        let remote = ssh::join_remote(&self.remote_base(), &name);
+        let event_tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+        self.editor_loading = true;
+        std::thread::spawn(move || {
+            let worker_profile = profile.clone();
+            let result = (|| -> Result<TextDocument, String> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                runtime.block_on(async move {
+                    let opts = worker_connect_options();
+                    let client = SftpClient::connect(&worker_profile, &opts)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    editor::open_remote(&client, &remote)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+            })();
+            let _ = event_tx.send(AppEvent::EditorOpened(
+                result.map(|doc| (doc, Some(profile))),
+            ));
+            if let Some(wake) = &waker {
+                wake();
+            }
+        });
+    }
+
+    pub fn save_editor(&mut self) {
+        self.save_editor_with_force(false);
+    }
+
+    pub fn force_save_editor(&mut self) {
+        self.save_editor_with_force(true);
+    }
+
+    fn save_editor_with_force(&mut self, force: bool) {
+        let Some(state) = self.editor.as_mut() else {
+            return;
+        };
+        let content = state.buffer.text.clone();
+        match state.doc.target.clone() {
+            EditTarget::Local(_) => match editor::save_local(&mut state.doc, &content, force) {
+                Ok(()) => {
+                    state.error = None;
+                    state.status = "Saved".into();
+                    self.toast("Saved file", ToastTone::Success);
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    state.error = Some(message.clone());
+                    state.status = "Save failed".into();
+                    self.toast(format!("Save failed: {message}"), ToastTone::Error);
+                }
+            },
+            EditTarget::Remote(_) => {
+                if state.saving {
+                    return;
+                }
+                let Some(profile) = state.profile.clone() else {
+                    state.error = Some("No SFTP host is attached to this remote file".into());
+                    return;
+                };
+                let doc = state.doc.clone();
+                state.saving = true;
+                state.error = None;
+                state.status = "Saving...".into();
+                let event_tx = self.event_tx.clone();
+                let waker = self.waker.clone();
+                let saved_content = content.clone();
+                let content_for_save = saved_content.clone();
+                std::thread::spawn(move || {
+                    let result = (|| -> Result<TextDocument, String> {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|e| e.to_string())?;
+                        runtime.block_on(async move {
+                            let opts = worker_connect_options();
+                            let client = SftpClient::connect(&profile, &opts)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            let mut doc = doc;
+                            editor::save_remote(&client, &mut doc, &content_for_save, force)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            Ok(doc)
+                        })
+                    })();
+                    let _ = event_tx.send(AppEvent::EditorSaved {
+                        content: saved_content,
+                        result,
+                    });
+                    if let Some(wake) = &waker {
+                        wake();
+                    }
+                });
+            }
+        }
+    }
+
+    pub fn close_editor(&mut self) {
+        if let Some(state) = self.editor.as_mut() {
+            if state.dirty() {
+                let message = "Unsaved changes: save or discard before closing".to_string();
+                state.error = Some(message.clone());
+                self.toast(message, ToastTone::Error);
+                return;
+            }
+        }
+        self.editor = None;
+    }
+
+    pub fn discard_editor(&mut self) {
+        self.editor = None;
+        self.toast("Discarded editor changes", ToastTone::Info);
     }
 
     pub fn sftp_list(&mut self, tab_id: u64, path: String) {
@@ -1953,10 +2839,18 @@ impl App {
     }
 
     pub fn resolve_password(&self, profile: &SessionProfile) -> Option<String> {
-        let reference = profile.password_ref.as_deref()?;
-        self.vault
-            .as_ref()
-            .and_then(|vault| vault.get(reference).map(str::to_string))
+        if let Some(reference) = profile.password_ref.as_deref() {
+            if let Some(pw) = self
+                .vault
+                .as_ref()
+                .and_then(|vault| vault.get(reference).map(str::to_string))
+            {
+                return Some(pw);
+            }
+        }
+        self.ephemeral_passwords
+            .get(&profile.display_name())
+            .cloned()
     }
 
     fn connect_options_for(&self, profile: &SessionProfile) -> ConnectOptions {
@@ -2471,6 +3365,7 @@ impl App {
                     for pane in &mut tab.panes {
                         if pane.live_id.is_some() {
                             pane.vt.feed(echo.as_bytes());
+                            pane.begin_block(command);
                         }
                     }
                 }
@@ -2489,8 +3384,35 @@ impl App {
         }
         if let Some(terminal) = self.active_terminal_mut() {
             terminal.vt.feed(format!("{command}\r\n").as_bytes());
+            terminal.begin_block(command);
         }
         true
+    }
+
+    pub fn toggle_blocks(&mut self) {
+        if let Some(terminal) = self.active_terminal_mut() {
+            terminal.show_blocks = !terminal.show_blocks;
+        }
+    }
+
+    pub fn block_prev(&mut self) {
+        if let Some(terminal) = self.active_terminal_mut() {
+            terminal.select_prev_block();
+        }
+    }
+
+    pub fn block_next(&mut self) {
+        if let Some(terminal) = self.active_terminal_mut() {
+            terminal.select_next_block();
+        }
+    }
+
+    pub fn select_block(&mut self, index: usize) {
+        if let Some(terminal) = self.active_terminal_mut() {
+            if index < terminal.command_blocks.len() {
+                terminal.selected_block = Some(index);
+            }
+        }
     }
 
     pub fn toggle_broadcast(&mut self) {
@@ -3304,6 +4226,7 @@ impl App {
             .filter(|t| !t.is_empty())
             .collect();
         let editing = form.editing.clone();
+        let preset_password = form.preset_password.clone();
         if let Some(old) = editing.as_ref().filter(|old| **old != name) {
             // A rename keeps saved forwards pointing at the host.
             for tunnel in &mut self.tunnels {
@@ -3390,6 +4313,9 @@ impl App {
             }
             self.sessions.push(session);
         }
+        if let Some(pw) = preset_password {
+            self.ephemeral_passwords.insert(name.clone(), pw);
+        }
         self.selected_session = Some(name.clone());
         self.profile = None;
         self.persist();
@@ -3426,6 +4352,8 @@ impl App {
             .or_else(|| form.port.text.trim().parse::<u16>().ok())
             .unwrap_or(22);
         let name = format!("{user_part}@{host}:{port}");
+        let password_text = form.password.text.clone();
+        let has_password = !password_text.is_empty();
         let session = Session {
             id: name.clone(),
             name: name.clone(),
@@ -3437,7 +4365,11 @@ impl App {
             protocol: Protocol::Ssh,
             status: Status::Connecting,
             last_used: "Just now".into(),
-            auth: "SSH agent".into(),
+            auth: if has_password {
+                "Password".into()
+            } else {
+                "SSH agent".into()
+            },
             ..Default::default()
         };
         let tab_id = self.alloc_id();
@@ -3458,7 +4390,11 @@ impl App {
         self.active_tab = self.tabs.len() - 1;
         self.quick_connect = None;
         let index = self.active_tab;
-        self.start_session(index, session, None);
+        self.start_session(
+            index,
+            session,
+            has_password.then_some(password_text),
+        );
         self.persist();
         self.toast(format!("Connecting to {name}"), ToastTone::Info);
     }
@@ -3504,6 +4440,29 @@ impl App {
         };
         let command = snippet.command.clone();
         let name = snippet.name.clone();
+        let placeholders = extract_placeholders(&command);
+        if !placeholders.is_empty() {
+            let params = placeholders
+                .into_iter()
+                .map(|placeholder| {
+                    let mut value = TextEdit::default();
+                    if !placeholder.default.is_empty() {
+                        value.replace_text(&placeholder.default);
+                    }
+                    WorkflowParam {
+                        name: placeholder.name,
+                        value,
+                    }
+                })
+                .collect();
+            self.workflow_prompt = Some(WorkflowPrompt {
+                snippet_name: name,
+                template: command,
+                params,
+                error: None,
+            });
+            return true;
+        }
         if self.send_command(&command) {
             self.toast(format!("Ran {name}"), ToastTone::Info);
             true
@@ -3514,6 +4473,29 @@ impl App {
             );
             false
         }
+    }
+
+    pub fn submit_workflow_prompt(&mut self) {
+        let Some(prompt) = self.workflow_prompt.take() else {
+            return;
+        };
+        let mut values = HashMap::new();
+        for param in &prompt.params {
+            values.insert(param.name.clone(), param.value.text.trim().to_string());
+        }
+        let rendered = render_workflow_template(&prompt.template, &values);
+        if self.send_command(&rendered) {
+            self.toast(format!("Ran {}", prompt.snippet_name), ToastTone::Info);
+        } else {
+            self.toast(
+                "Open a connected terminal to run snippets",
+                ToastTone::Error,
+            );
+        }
+    }
+
+    pub fn cancel_workflow_prompt(&mut self) {
+        self.workflow_prompt = None;
     }
 
     pub fn palette_items(&self) -> Vec<PaletteItem> {
@@ -3538,10 +4520,24 @@ impl App {
             });
         }
         for (index, snippet) in self.macros.iter().enumerate() {
+            let placeholders = extract_placeholders(&snippet.command);
             items.push(PaletteItem {
                 group: "Snippets",
                 label: format!("Run snippet · {}", snippet.name),
-                hint: snippet.command.clone(),
+                hint: if placeholders.is_empty() {
+                    snippet.command.clone()
+                } else {
+                    format!(
+                        "{} ({} input(s): {})",
+                        snippet.command,
+                        placeholders.len(),
+                        placeholders
+                            .iter()
+                            .map(|p| p.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                },
                 icon: &icons::PLAY,
                 action: PaletteAction::RunSnippet(index),
             });
@@ -3582,6 +4578,27 @@ impl App {
                 hint: "One-off SSH session".into(),
                 icon: &icons::TERMINAL,
                 action: PaletteAction::QuickConnect,
+            },
+            PaletteItem {
+                group: "Actions",
+                label: "Network scanner".into(),
+                hint: "Scan subnet & detect devices via MAC OUI".into(),
+                icon: &icons::RADAR,
+                action: PaletteAction::OpenScanner,
+            },
+            PaletteItem {
+                group: "Actions",
+                label: "Default credentials".into(),
+                hint: "Browse defaults by brand, model & type".into(),
+                icon: &icons::KEY,
+                action: PaletteAction::OpenCredentials,
+            },
+            PaletteItem {
+                group: "Actions",
+                label: "Open ahmedfayaz.com".into(),
+                hint: "Visit author website".into(),
+                icon: &icons::EXTERNAL_LINK,
+                action: PaletteAction::OpenWebsite,
             },
             PaletteItem {
                 group: "Actions",
@@ -3653,6 +4670,17 @@ impl App {
                 icon: &icons::GLOBE,
                 action: PaletteAction::LaunchVnc,
             },
+            PaletteItem {
+                group: "Actions",
+                label: if self.xserver_stop.is_some() {
+                    "Stop embedded X11 server".into()
+                } else {
+                    "Start embedded X11 server".into()
+                },
+                hint: self.xserver_status.clone(),
+                icon: &icons::GLOBE,
+                action: PaletteAction::ToggleXServer,
+            },
         ]);
         items.push(PaletteItem {
             group: "Actions",
@@ -3701,6 +4729,9 @@ impl App {
                 self.drawer_tab = DrawerTab::Sftp;
             }
             PaletteAction::OpenSftpTab => self.open_sftp_tab(),
+            PaletteAction::OpenScanner => self.open_scanner_tab(),
+            PaletteAction::OpenCredentials => self.open_credentials_tab(),
+            PaletteAction::OpenWebsite => self.open_external_url("https://ahmedfayaz.com"),
             PaletteAction::OpenTunnels => {
                 self.drawer_open = true;
                 self.drawer_tab = DrawerTab::Tunnels;
@@ -3727,6 +4758,7 @@ impl App {
             PaletteAction::LaunchX11 => self.launch_external(ExternalKind::X11),
             PaletteAction::LaunchRdp => self.launch_external(ExternalKind::Rdp),
             PaletteAction::LaunchVnc => self.launch_external(ExternalKind::Vnc),
+            PaletteAction::ToggleXServer => self.toggle_xserver(),
         }
     }
 
@@ -3848,6 +4880,7 @@ impl App {
                     match event {
                         WorkerEvent::Data(data) => {
                             if let Some(pane) = self.tabs[index].pane_mut(pane_id) {
+                                pane.append_block_output(&data);
                                 pane.vt.feed(&data);
                                 pane.connected = true;
                                 pane.connecting = false;
@@ -3873,6 +4906,7 @@ impl App {
                                 pane.status = message.clone();
                                 pane.connected = false;
                                 pane.connecting = false;
+                                pane.finish_block();
                                 pane.feed_text(&format!("\r\n[error] {message}\r\n"));
                             }
                             if is_active {
@@ -3883,6 +4917,7 @@ impl App {
                             if let Some(pane) = self.tabs[index].pane_mut(pane_id) {
                                 pane.connected = false;
                                 pane.connecting = false;
+                                pane.finish_block();
                                 if pane.error.is_none() {
                                     pane.status = match code {
                                         Some(code) => format!("Disconnected (exit {code})"),
@@ -3965,9 +5000,79 @@ impl App {
                         }
                     }
                 }
+                AppEvent::EditorOpened(result) => {
+                    self.editor_loading = false;
+                    match result {
+                        Ok((doc, profile)) => {
+                            let label = doc.label();
+                            self.editor = Some(EditorState::new(doc, profile));
+                            self.toast(format!("Editing {label}"), ToastTone::Info);
+                        }
+                        Err(error) => {
+                            self.toast(format!("Editor: {error}"), ToastTone::Error);
+                        }
+                    }
+                }
+                AppEvent::EditorSaved { content, result } => match result {
+                    Ok(doc) => {
+                        if let Some(state) = self.editor.as_mut() {
+                            state.doc = doc;
+                            state.saving = false;
+                            state.error = None;
+                            state.status = if state.buffer.text == content {
+                                "Saved".into()
+                            } else {
+                                "Saved (buffer changed during save)".into()
+                            };
+                        }
+                        self.toast("Saved remote file", ToastTone::Success);
+                    }
+                    Err(error) => {
+                        if let Some(state) = self.editor.as_mut() {
+                            state.saving = false;
+                            state.status = "Save failed".into();
+                            state.error = Some(error.clone());
+                        }
+                        self.toast(format!("Save failed: {error}"), ToastTone::Error);
+                    }
+                },
+                AppEvent::XServer(message) => {
+                    let failed = message.starts_with("X11 server error");
+                    if failed || message == "Stopped" {
+                        self.xserver_stop = None;
+                    }
+                    self.xserver_status = message.clone();
+                    self.toast(
+                        message,
+                        if failed {
+                            ToastTone::Error
+                        } else {
+                            ToastTone::Info
+                        },
+                    );
+                }
                 AppEvent::Scan(rows) => {
                     self.scan_results = rows;
                     self.scan_running = false;
+                }
+                AppEvent::NetScan(result) => {
+                    self.netscan_running = false;
+                    self.netscan_last = "Just now".into();
+                    match result {
+                        Ok(hosts) => {
+                            let count = hosts.len();
+                            self.netscan_error = None;
+                            self.netscan_hosts = hosts;
+                            self.toast(
+                                format!("Discovered {count} device(s)"),
+                                ToastTone::Success,
+                            );
+                        }
+                        Err(err) => {
+                            self.netscan_error = Some(err.clone());
+                            self.toast(format!("Scan failed: {err}"), ToastTone::Error);
+                        }
+                    }
                 }
                 AppEvent::External(result) => match result {
                     Ok(message) => self.toast(message, ToastTone::Success),
@@ -4210,6 +5315,12 @@ pub fn scene_settings_keyboard(app: &mut App) {
 pub fn scene_sftp_tab(app: &mut App) {
     app.apply_preview("sftp-tab");
 }
+pub fn scene_scanner(app: &mut App) {
+    app.apply_preview("scanner");
+}
+pub fn scene_credentials(app: &mut App) {
+    app.apply_preview("credentials");
+}
 pub fn scene_tunnels(app: &mut App) {
     app.apply_preview("tunnels");
 }
@@ -4230,6 +5341,8 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("settings-keyboard", scene_settings_keyboard),
     ("keys", scene_keys),
     ("sftp-tab", scene_sftp_tab),
+    ("scanner", scene_scanner),
+    ("credentials", scene_credentials),
     ("tunnels", scene_tunnels),
     ("palette", scene_palette),
     ("profile", scene_profile),
@@ -4912,5 +6025,276 @@ mod tests {
         assert_eq!(app.sftp_remote.path, vec!["etc", "conf.d"]);
         app.follow_command_cd("cd");
         assert!(app.sftp_remote.path.is_empty());
+    }
+
+    #[test]
+    fn command_blocks_capture_output_and_navigate() {
+        let session = sample_session();
+        let mut pane = TerminalPane::new(&session);
+        pane.begin_block("echo one");
+        pane.append_block_output(b"\x1b[32mone\x1b[0m\r\nsecond\r\n");
+        pane.begin_block("false");
+        pane.append_block_output(b"error text\r\n");
+        pane.finish_block();
+        assert_eq!(pane.command_blocks.len(), 2);
+        assert!(pane.command_blocks[0].finished);
+        assert_eq!(
+            pane.command_blocks[0].output_lines(),
+            vec!["one".to_string(), "second".to_string()]
+        );
+        assert_eq!(pane.command_blocks[1].command, "false");
+        assert!(pane.command_blocks[1].finished);
+        assert!(pane.command_blocks[1].output.contains("error text"));
+        pane.selected_block = Some(0);
+        pane.select_next_block();
+        assert_eq!(pane.selected_block, Some(1));
+        pane.select_next_block();
+        assert_eq!(pane.selected_block, Some(1));
+        pane.select_prev_block();
+        assert_eq!(pane.selected_block, Some(0));
+    }
+
+    #[test]
+    fn osc133_markers_capture_exit_code_and_strip_from_output() {
+        let session = sample_session();
+        let mut pane = TerminalPane::new(&session);
+        pane.begin_block("false");
+        pane.append_block_output(b"line one\r\n\x1b]133;D;1\x07");
+        assert!(pane.command_blocks[0].finished);
+        assert_eq!(pane.command_blocks[0].exit_code, Some(1));
+        assert!(!pane.command_blocks[0].output.contains("133"));
+        assert_eq!(
+            pane.command_blocks[0].output_lines(),
+            vec!["line one".to_string()]
+        );
+
+        pane.begin_block("echo split");
+        pane.append_block_output(b"part ");
+        pane.append_block_output(b"\x1b]133;");
+        pane.append_block_output(b"D;0\x1b\\");
+        assert_eq!(pane.command_blocks[1].exit_code, Some(0));
+        assert!(pane.command_blocks[1].finished);
+        assert_eq!(pane.command_blocks[1].output, "part ");
+
+        pane.begin_block("osc633");
+        pane.append_block_output(b"\x1b]633;D;127;other\x07");
+        assert_eq!(pane.command_blocks[2].exit_code, Some(127));
+        assert!(pane.command_blocks[2].output.is_empty());
+    }
+
+    #[test]
+    fn osc133_a_b_c_markers_do_not_leak_into_output() {
+        let session = sample_session();
+        let mut pane = TerminalPane::new(&session);
+        pane.begin_block("ls");
+        pane.append_block_output(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\n\x1b]133;C\x07file.txt\n");
+        assert!(!pane.command_blocks[0].finished);
+        assert_eq!(pane.command_blocks[0].exit_code, None);
+        assert_eq!(
+            pane.command_blocks[0].output_lines(),
+            vec!["$ ls".to_string(), "file.txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn submitted_commands_create_blocks_and_toggle_view() {
+        let mut app = App::default();
+        let session = sample_session();
+        let mut pane = TerminalPane::new(&session);
+        pane.pane_id = 7;
+        pane.live_id = Some(7);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.live.insert(7, LiveSession { cmd_tx: tx });
+        app.tabs.push(UiTab {
+            id: 70,
+            title: session.name.clone(),
+            subtitle: session.endpoint(),
+            protocol: Protocol::Ssh,
+            status: Status::Connected,
+            kind: TabKind::Terminal,
+            panes: vec![pane],
+            layout: Some(PaneNode::Leaf(7)),
+            active_pane: 7,
+            profile: Some(session.to_profile()),
+        });
+        app.quick_cmd.replace_text("uptime");
+        app.submit_command();
+        let pane = app.tabs[0].pane(7).unwrap();
+        assert_eq!(pane.command_blocks.len(), 1);
+        assert_eq!(pane.command_blocks[0].command, "uptime");
+        assert_eq!(pane.selected_block, Some(0));
+        assert!(!pane.show_blocks);
+        app.toggle_blocks();
+        assert!(app.tabs[0].pane(7).unwrap().show_blocks);
+        match rx.try_recv().unwrap() {
+            SessionCommand::Input(bytes) => assert_eq!(bytes, b"uptime\r"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn editor_close_guards_unsaved_changes_and_saves_locally() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        std::fs::write(&path, "start").unwrap();
+        let mut app = App::default();
+        app.open_local_editor(path.clone());
+        assert!(app.editor.is_some());
+        assert!(!app.editor.as_ref().unwrap().dirty());
+        app.editor
+            .as_mut()
+            .unwrap()
+            .buffer
+            .replace_text("edited content");
+        assert!(app.editor.as_ref().unwrap().dirty());
+        app.close_editor();
+        assert!(app.editor.is_some());
+        assert!(app
+            .editor
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Unsaved changes"));
+        app.save_editor();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited content");
+        assert!(!app.editor.as_ref().unwrap().dirty());
+        app.close_editor();
+        assert!(app.editor.is_none());
+
+        let binary = dir.path().join("blob.bin");
+        std::fs::write(&binary, [0x00, 0xFF]).unwrap();
+        app.open_local_editor(binary);
+        assert!(app.editor.is_none());
+    }
+
+    #[test]
+    fn workflow_template_placeholders_and_substitution() {
+        let placeholders =
+            extract_placeholders("ssh {{user}}@{{host=10.0.0.1}} && echo {{user}} {{missing}}");
+        assert_eq!(
+            placeholders,
+            vec![
+                WorkflowPlaceholder {
+                    name: "user".into(),
+                    default: String::new()
+                },
+                WorkflowPlaceholder {
+                    name: "host".into(),
+                    default: "10.0.0.1".into()
+                },
+                WorkflowPlaceholder {
+                    name: "missing".into(),
+                    default: String::new()
+                }
+            ]
+        );
+        let mut values = HashMap::new();
+        values.insert("user".into(), "root".into());
+        values.insert("host".into(), "example.com".into());
+        assert_eq!(
+            render_workflow_template(
+                "ssh {{user}}@{{host=10.0.0.1}} && echo {{user}} {{missing}}",
+                &values
+            ),
+            "ssh root@example.com && echo root {{missing}}"
+        );
+        values.remove("host");
+        assert_eq!(
+            render_workflow_template("ssh {{host=10.0.0.1}}", &values),
+            "ssh 10.0.0.1"
+        );
+        assert!(extract_placeholders("echo plain").is_empty());
+    }
+
+    #[test]
+    fn parameterized_snippet_prompts_and_runs_substituted_command() {
+        let mut app = App::default();
+        app.macros.push(MacroItem {
+            id: 1,
+            name: "Ping host".into(),
+            command: "ping -c 1 {{host}}".into(),
+        });
+        assert!(app.run_snippet(0));
+        let prompt = app.workflow_prompt.as_ref().unwrap();
+        assert_eq!(prompt.params.len(), 1);
+        assert_eq!(prompt.params[0].name, "host");
+        assert!(prompt.params[0].value.text.is_empty());
+
+        let session = sample_session();
+        let mut pane = TerminalPane::new(&session);
+        pane.pane_id = 9;
+        pane.live_id = Some(9);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.live.insert(9, LiveSession { cmd_tx: tx });
+        app.tabs.push(UiTab {
+            id: 90,
+            title: session.name.clone(),
+            subtitle: session.endpoint(),
+            protocol: Protocol::Ssh,
+            status: Status::Connected,
+            kind: TabKind::Terminal,
+            panes: vec![pane],
+            layout: Some(PaneNode::Leaf(9)),
+            active_pane: 9,
+            profile: Some(session.to_profile()),
+        });
+        app.workflow_prompt.as_mut().unwrap().params[0]
+            .value
+            .replace_text("10.0.0.5");
+        app.submit_workflow_prompt();
+        assert!(app.workflow_prompt.is_none());
+        match rx.try_recv().unwrap() {
+            SessionCommand::Input(bytes) => assert_eq!(bytes, b"ping -c 1 10.0.0.5\r"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert_eq!(
+            app.tabs[0].pane(9).unwrap().command_blocks[0].command,
+            "ping -c 1 10.0.0.5"
+        );
+    }
+
+    #[test]
+    fn scanner_and_credentials_tabs_and_preset_keep_secrets_out_of_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path().join("sessions.toml"));
+        let mut app = App::from_config(Some(store.clone()), AppConfig::default());
+
+        app.open_scanner_tab();
+        assert_eq!(app.active_tab().unwrap().kind, TabKind::Scanner);
+        assert_eq!(app.scanner_tab, ScannerViewTab::Scan);
+
+        app.open_credentials_tab();
+        assert_eq!(app.active_tab().unwrap().kind, TabKind::Scanner);
+        assert_eq!(app.scanner_tab, ScannerViewTab::Credentials);
+
+        app.open_profile_with_credential("raspberry-pi", Some("192.168.1.50"));
+        assert!(app.profile.is_some());
+        {
+            let form = app.profile.as_ref().unwrap();
+            assert_eq!(form.user.text, "pi");
+            assert_eq!(form.host.text, "192.168.1.50");
+            assert_eq!(form.preset_password.as_deref(), Some("raspberry"));
+        }
+        app.save_profile();
+        let saved_text = std::fs::read_to_string(&store.path).unwrap();
+        assert!(
+            !saved_text.contains("raspberry"),
+            "preset password must never be written to sessions.toml"
+        );
+        let profile = app.sessions[0].to_profile();
+        assert_eq!(app.resolve_password(&profile).as_deref(), Some("raspberry"));
+    }
+
+    #[test]
+    fn quick_connect_with_credential_populates_fields() {
+        let mut app = App::default();
+        app.open_quick_connect_with_credential("dell-idrac", Some("10.0.0.9"));
+        let form = app.quick_connect.as_ref().unwrap();
+        assert_eq!(form.target.text, "10.0.0.9");
+        assert_eq!(form.user.text, "root");
+        assert_eq!(form.port.text, "22");
+        assert_eq!(form.password.text, "calvin");
     }
 }
