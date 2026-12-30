@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish (e.g. v0.1.0). Leave empty for a test build only."
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -31,6 +36,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -100,17 +107,27 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Publish even if one build didn't finish (for example GitHub had no macOS
+    # runner free), as long as the run wasn't cancelled. Linux and Windows are
+    # still required below; macOS is added when it built.
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/v') || inputs.tag != '') }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: unsigned-ubuntu-latest
           path: dist
 
-      - uses: actions/download-artifact@v4
+      - name: Download macOS artifact (skipped if the macOS build didn't finish)
+        id: dl_mac
+        continue-on-error: true
+        uses: actions/download-artifact@v4
         with:
           name: unsigned-macos-latest
           path: dist
+
+      - name: Note missing macOS build
+        if: steps.dl_mac.outcome != 'success'
+        run: echo "::warning::The macOS build did not finish, so this release has no macOS binary. Run the Release workflow again for this tag to add it."
 
       - name: Download signed Windows artifact (if available)
         id: dl_signed
@@ -135,5 +152,6 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
           files: dist/*
