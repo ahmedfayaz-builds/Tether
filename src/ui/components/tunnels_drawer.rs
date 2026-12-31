@@ -216,6 +216,56 @@ pub fn view(app: &App) -> El {
     }
     list = list.child(diag_card);
 
+    list = list.child(
+        col()
+            .key("drawer-network-discovery")
+            .w_full()
+            .pt(12.0)
+            .gap(8.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(text("Network discovery").font(theme::BODY_MED).color(p.text))
+                    .child(if app.netscan_hosts.is_empty() {
+                        el().size(0.0, 0.0)
+                    } else {
+                        text(format!("{} found", app.netscan_hosts.len()))
+                            .font(theme::TINY)
+                            .color(p.muted)
+                    }),
+            )
+            .child(
+                text("Scan LAN IPs with IEEE MAC OUI & default credentials.")
+                    .font(theme::SMALL)
+                    .color(p.muted)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        secondary_button(&p, "Network scanner")
+                            .key("drawer-open-scanner")
+                            .on_press(|s: &mut App| {
+                                s.drawer_open = false;
+                                s.open_scanner_tab();
+                            }),
+                    )
+                    .child(
+                        secondary_button(&p, "Defaults")
+                            .key("drawer-open-creds")
+                            .on_press(|s: &mut App| {
+                                s.drawer_open = false;
+                                s.open_credentials_tab();
+                            }),
+                    ),
+            ),
+    );
+
     let mut scan = col()
         .w_full()
         .pt(12.0)

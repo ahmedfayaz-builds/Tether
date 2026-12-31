@@ -162,9 +162,10 @@ fn scan_view(app: &App, p: &Palette) -> El {
                 .justify_between()
                 .child(
                     text(format!(
-                        "{} discovered · Last scan: {} · MAC OUI + SSH banner fingerprinting",
+                        "{} discovered · Last scan: {} · {} IEEE OUIs + ARP/DNS + SSH banner",
                         app.netscan_hosts.len(),
-                        app.netscan_last
+                        app.netscan_last,
+                        crate::netscan::oui_database_len()
                     ))
                     .font(theme::TINY)
                     .color(p.muted),
@@ -212,6 +213,7 @@ fn scan_view(app: &App, p: &Palette) -> El {
     }
 
     col()
+        .key("scanner-scan-body")
         .w_full()
         .grow(1.0)
         .min_w(0.0)
@@ -233,7 +235,14 @@ fn scan_view(app: &App, p: &Palette) -> El {
 
 fn host_card(app: &App, p: &Palette, host: &DiscoveredHost) -> El {
     let selected = app.netscan_selected_ip.as_deref() == Some(host.ip.as_str());
-    let creds = device_creds::suggest_for_device(&host.vendor, &host.device_hint);
+    let creds = device_creds::suggest_for_device(
+        &host.vendor,
+        &format!(
+            "{} {}",
+            host.device_hint,
+            host.hostname.as_deref().unwrap_or("")
+        ),
+    );
     let ip_select = host.ip.clone();
     let ip_connect = host.ip.clone();
     let connect_port = if host.open_ports.contains(&22) {
@@ -347,6 +356,14 @@ fn host_card(app: &App, p: &Palette, host: &DiscoveredHost) -> El {
                         .font(theme::MONO_MED)
                         .color(p.text),
                 )
+                .child(if let Some(name) = &host.hostname {
+                    text(name.clone())
+                        .font(theme::SMALL)
+                        .color(p.text_secondary)
+                        .truncate()
+                } else {
+                    el().size(0.0, 0.0)
+                })
                 .child(
                     el().px(6.0)
                         .py(2.0)
@@ -535,6 +552,7 @@ fn credentials_view(app: &App, p: &Palette) -> El {
     }
 
     col()
+        .key("scanner-creds-body")
         .w_full()
         .grow(1.0)
         .min_w(0.0)

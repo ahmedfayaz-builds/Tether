@@ -103,6 +103,13 @@ mod tests {
         assert!(rt.find("netscan-target").is_some());
         click(&mut rt, "scanner-subtab-creds");
         assert!(rt.find("cred-search").is_some());
+        let mut drawer_app = App::default();
+        drawer_app.apply_preview("tunnels");
+        let mut drt = Runtime::new(drawer_app, view, (1440.0, 900.0), Env::new(true, 1.0));
+        drt.frame(0.0);
+        click(&mut drt, "drawer-open-scanner");
+        assert!(!drt.state.drawer_open);
+        assert!(drt.find("netscan-target").is_some());
     }
 
     fn terminal_size_in(window: (f32, f32)) -> (u16, u16) {

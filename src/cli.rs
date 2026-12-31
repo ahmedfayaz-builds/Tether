@@ -1944,7 +1944,12 @@ async fn cmd_diag(cmd: DiagCmd) -> Result<i32> {
                     .latency_ms
                     .map(|ms| format!("{ms}ms"))
                     .unwrap_or_else(|| "-".into());
-                let creds = device_creds::suggest_for_device(&h.vendor, &h.device_hint);
+                let creds_hint = format!(
+                    "{} {}",
+                    h.device_hint,
+                    h.hostname.as_deref().unwrap_or("")
+                );
+                let creds = device_creds::suggest_for_device(&h.vendor, &creds_hint);
                 let cred_hint = creds
                     .first()
                     .map(|c| format!("  default={}/{}", c.username, c.password_display()))
@@ -1954,9 +1959,13 @@ async fn cmd_diag(cmd: DiagCmd) -> Result<i32> {
                 } else {
                     format!(" ({})", h.device_hint)
                 };
+                let host_label = match &h.hostname {
+                    Some(name) => format!("{} ({name})", h.ip),
+                    None => h.ip.clone(),
+                };
                 println!(
-                    "{:<15}  {:<17}  {} [{}]{}  ports={}  rtt={}{}",
-                    h.ip,
+                    "{:<24}  {:<17}  {} [{}]{}  ports={}  rtt={}{}",
+                    host_label,
                     mac,
                     h.vendor,
                     h.device_type.label(),

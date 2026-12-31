@@ -498,7 +498,8 @@ fn footer_bar<'a>(app: &'a App) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
         .child(
             text(format!(
-                "Tether 0.1.0 · {} host(s) · {} tab(s)",
+                "Tether {} · {} host(s) · {} tab(s)",
+                env!("CARGO_PKG_VERSION"),
                 app.sessions.len(),
                 app.tabs.len()
             ))

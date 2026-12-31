@@ -447,10 +447,14 @@ fn scanner_body(app: &App) -> El {
                                     .truncate(),
                             )
                             .child(
-                                text(host.vendor.clone())
-                                    .font(theme::TINY)
-                                    .color(p.muted)
-                                    .truncate(),
+                                text(
+                                    host.hostname
+                                        .clone()
+                                        .unwrap_or_else(|| host.vendor.clone()),
+                                )
+                                .font(theme::TINY)
+                                .color(p.muted)
+                                .truncate(),
                             ),
                     )
                     .child(

@@ -2278,7 +2278,9 @@ impl App {
 
     pub fn save_discovered_host_profile(&mut self, host: &DiscoveredHost, cred_id: Option<&str>) {
         let mut form = ProfileForm::blank();
-        let label = if host.vendor != "Unknown" {
+        let label = if let Some(hostname) = host.hostname.as_deref().filter(|h| !h.is_empty()) {
+            format!("{hostname} ({})", host.ip)
+        } else if host.vendor != "Unknown" {
             format!("{} ({})", host.vendor, host.ip)
         } else {
             host.ip.clone()

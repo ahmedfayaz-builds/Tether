@@ -23,5 +23,5 @@ pub mod x11;
 pub mod xserver;
 
 pub fn banner() -> &'static str {
-    "tether 0.1.0"
+    concat!("tether ", env!("CARGO_PKG_VERSION"))
 }

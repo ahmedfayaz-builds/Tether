@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
@@ -60,6 +60,8 @@ pub struct OuiInfo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredHost {
     pub ip: String,
+    #[serde(default)]
+    pub hostname: Option<String>,
     pub mac: Option<String>,
     pub vendor: String,
     pub device_type: DeviceType,
@@ -67,6 +69,183 @@ pub struct DiscoveredHost {
     pub open_ports: Vec<u16>,
     pub ssh_banner: Option<String>,
     pub latency_ms: Option<u32>,
+}
+
+const FULL_OUI_TSV: &str = include_str!("../assets/oui.tsv");
+
+struct FullOuiIndex {
+    ma_l: Vec<([u8; 3], &'static str)>,
+    ma_m: Vec<(u32, &'static str)>,
+    ma_s: Vec<(u64, &'static str)>,
+}
+
+static FULL_OUI_INDEX: OnceLock<FullOuiIndex> = OnceLock::new();
+
+fn full_oui_index() -> &'static FullOuiIndex {
+    FULL_OUI_INDEX.get_or_init(|| {
+        let mut ma_l = Vec::with_capacity(37_000);
+        let mut ma_m = Vec::with_capacity(6_000);
+        let mut ma_s = Vec::with_capacity(11_000);
+        for line in FULL_OUI_TSV.lines() {
+            let Some((hex, vendor)) = line.split_once('\t') else {
+                continue;
+            };
+            let vendor = vendor.trim();
+            if vendor.is_empty() {
+                continue;
+            }
+            match hex.len() {
+                6 => {
+                    if let Ok(val) = u32::from_str_radix(hex, 16) {
+                        let key = [
+                            ((val >> 16) & 0xFF) as u8,
+                            ((val >> 8) & 0xFF) as u8,
+                            (val & 0xFF) as u8,
+                        ];
+                        ma_l.push((key, vendor));
+                    }
+                }
+                7 => {
+                    if let Ok(val) = u32::from_str_radix(hex, 16) {
+                        ma_m.push((val, vendor));
+                    }
+                }
+                9 => {
+                    if let Ok(val) = u64::from_str_radix(hex, 16) {
+                        ma_s.push((val, vendor));
+                    }
+                }
+                _ => {}
+            }
+        }
+        ma_l.sort_unstable_by_key(|(k, _)| *k);
+        ma_l.dedup_by_key(|(k, _)| *k);
+        ma_m.sort_unstable_by_key(|(k, _)| *k);
+        ma_m.dedup_by_key(|(k, _)| *k);
+        ma_s.sort_unstable_by_key(|(k, _)| *k);
+        ma_s.dedup_by_key(|(k, _)| *k);
+        FullOuiIndex { ma_l, ma_m, ma_s }
+    })
+}
+
+pub fn oui_database_len() -> usize {
+    let idx = full_oui_index();
+    idx.ma_l.len() + idx.ma_m.len() + idx.ma_s.len()
+}
+
+fn infer_device_type_from_vendor(vendor: &str) -> DeviceType {
+    let v = vendor.to_ascii_lowercase();
+    if v.contains("fortinet")
+        || v.contains("palo alto")
+        || v.contains("sonicwall")
+        || v.contains("watchguard")
+        || v.contains("sophos")
+        || v.contains("netgate")
+    {
+        DeviceType::Firewall
+    } else if v.contains("mikrotik")
+        || v.contains("routerboard")
+        || v.contains("ubiquiti")
+        || v.contains("cisco")
+        || v.contains("juniper")
+        || v.contains("tp-link")
+        || v.contains("netgear")
+        || v.contains("d-link")
+        || v.contains("linksys")
+        || v.contains("aruba")
+        || v.contains("ruckus")
+        || v.contains("draytek")
+        || v.contains("huawei")
+        || v.contains("zyxel")
+        || v.contains("tenda")
+        || v.contains("gl.inet")
+        || v.contains("gl technologies")
+    {
+        DeviceType::Router
+    } else if v.contains("raspberry pi") || v.contains("beagle") || v.contains("nvidia") {
+        DeviceType::Sbc
+    } else if v.contains("synology")
+        || v.contains("qnap")
+        || v.contains("western digital")
+        || v.contains("asustor")
+        || v.contains("buffalo")
+    {
+        DeviceType::Nas
+    } else if v.contains("hikvision")
+        || v.contains("dahua")
+        || v.contains("axis")
+        || v.contains("reolink")
+        || v.contains("amcrest")
+        || v.contains("hanwha")
+        || v.contains("vivotek")
+    {
+        DeviceType::Camera
+    } else if v.contains("grandstream")
+        || v.contains("yealink")
+        || v.contains("polycom")
+        || v.contains("snom")
+        || v.contains("fanvil")
+        || v.contains("apc")
+        || v.contains("schneider")
+    {
+        DeviceType::Voip
+    } else if v.contains("brother")
+        || v.contains("canon")
+        || v.contains("epson")
+        || v.contains("xerox")
+        || v.contains("lexmark")
+        || v.contains("ricoh")
+        || v.contains("kyocera")
+        || v.contains("zebra")
+    {
+        DeviceType::Printer
+    } else if v.contains("proxmox") {
+        DeviceType::Hypervisor
+    } else if v.contains("vmware")
+        || v.contains("virtualbox")
+        || v.contains("qemu")
+        || v.contains("xen")
+        || v.contains("hyper-v")
+    {
+        DeviceType::Vm
+    } else if v.contains("dell")
+        || v.contains("hewlett")
+        || v.contains("hpe")
+        || v.contains("supermicro")
+        || v.contains("lenovo")
+        || v.contains("fujitsu")
+    {
+        DeviceType::Server
+    } else if v.contains("espressif")
+        || v.contains("tuya")
+        || v.contains("shelly")
+        || v.contains("sonoff")
+        || v.contains("nest")
+        || v.contains("ring")
+        || v.contains("amazon")
+        || v.contains("google")
+        || v.contains("signify")
+        || v.contains("philips")
+        || v.contains("wyze")
+    {
+        DeviceType::IoT
+    } else if v.contains("apple")
+        || v.contains("intel")
+        || v.contains("realtek")
+        || v.contains("msi")
+        || v.contains("micro-star")
+        || v.contains("gigabyte")
+        || v.contains("samsung")
+        || v.contains("microsoft")
+        || v.contains("asustek")
+        || v.contains("asus")
+        || v.contains("sony")
+        || v.contains("nintendo")
+    {
+        DeviceType::Workstation
+    } else {
+        DeviceType::Unknown
+    }
 }
 
 /// Sorted IEEE OUI prefix table (strictly ascending `[u8; 3]`, no duplicates).
@@ -287,15 +466,55 @@ pub fn normalize_mac(raw: &str) -> Option<String> {
 pub fn lookup_oui(mac: &str) -> Option<OuiInfo> {
     let bytes = parse_mac_bytes(mac)?;
     let prefix = [bytes[0], bytes[1], bytes[2]];
-    if let Ok(idx) = OUI_TABLE.binary_search_by_key(&prefix, |(p, _, _)| *p) {
-        let (_, vendor, device_type) = OUI_TABLE[idx];
+    let local_admin = (prefix[0] & 0x02) != 0;
+    let idx = full_oui_index();
+
+    let ma_s_key = ((bytes[0] as u64) << 28)
+        | ((bytes[1] as u64) << 20)
+        | ((bytes[2] as u64) << 12)
+        | ((bytes[3] as u64) << 4)
+        | ((bytes[4] as u64) >> 4);
+    if let Ok(pos) = idx.ma_s.binary_search_by_key(&ma_s_key, |(k, _)| *k) {
+        let vendor = idx.ma_s[pos].1;
+        return Some(OuiInfo {
+            vendor: vendor.to_string(),
+            device_type: infer_device_type_from_vendor(vendor),
+            locally_administered: local_admin,
+        });
+    }
+
+    let ma_m_key = ((bytes[0] as u32) << 20)
+        | ((bytes[1] as u32) << 12)
+        | ((bytes[2] as u32) << 4)
+        | ((bytes[3] as u32) >> 4);
+    if let Ok(pos) = idx.ma_m.binary_search_by_key(&ma_m_key, |(k, _)| *k) {
+        let vendor = idx.ma_m[pos].1;
+        return Some(OuiInfo {
+            vendor: vendor.to_string(),
+            device_type: infer_device_type_from_vendor(vendor),
+            locally_administered: local_admin,
+        });
+    }
+
+    if let Ok(pos) = OUI_TABLE.binary_search_by_key(&prefix, |(p, _, _)| *p) {
+        let (_, vendor, device_type) = OUI_TABLE[pos];
         return Some(OuiInfo {
             vendor: vendor.to_string(),
             device_type,
-            locally_administered: (prefix[0] & 0x02) != 0,
+            locally_administered: local_admin,
         });
     }
-    if (prefix[0] & 0x02) != 0 {
+
+    if let Ok(pos) = idx.ma_l.binary_search_by_key(&prefix, |(k, _)| *k) {
+        let vendor = idx.ma_l[pos].1;
+        return Some(OuiInfo {
+            vendor: vendor.to_string(),
+            device_type: infer_device_type_from_vendor(vendor),
+            locally_administered: local_admin,
+        });
+    }
+
+    if local_admin {
         return Some(OuiInfo {
             vendor: "Private / Locally Administered".into(),
             device_type: DeviceType::Unknown,
@@ -477,6 +696,7 @@ pub fn classify_device(
     mac: Option<&str>,
     open_ports: &[u16],
     ssh_banner: Option<&str>,
+    hostname: Option<&str>,
 ) -> (String, DeviceType, String) {
     let oui = mac.and_then(lookup_oui);
     let mut vendor = oui
@@ -488,6 +708,53 @@ pub fn classify_device(
         .map(|o| o.device_type)
         .unwrap_or(DeviceType::Unknown);
     let mut hint = String::new();
+
+    if let Some(host) = hostname {
+        let h = host.to_ascii_lowercase();
+        if h.contains("raspberrypi") || h.contains("raspbian") {
+            dtype = DeviceType::Sbc;
+            hint = "Raspberry Pi".into();
+        } else if h.contains("unifi") || h.contains("ubnt") || h.contains("edgerouter") {
+            if vendor == "Unknown" {
+                vendor = "Ubiquiti".into();
+            }
+            dtype = DeviceType::Router;
+            hint = "Ubiquiti UniFi / EdgeOS".into();
+        } else if h.contains("mikrotik") || h.contains("routeros") {
+            if vendor == "Unknown" {
+                vendor = "MikroTik".into();
+            }
+            dtype = DeviceType::Router;
+            hint = "MikroTik RouterOS".into();
+        } else if h.contains("proxmox") || h.starts_with("pve") {
+            dtype = DeviceType::Hypervisor;
+            hint = "Proxmox VE".into();
+        } else if h.contains("synology") || h.contains("diskstation") {
+            dtype = DeviceType::Nas;
+            hint = "Synology DSM".into();
+        } else if h.contains("qnap") {
+            dtype = DeviceType::Nas;
+            hint = "QNAP NAS".into();
+        } else if h.contains("truenas") || h.contains("freenas") {
+            dtype = DeviceType::Nas;
+            hint = "TrueNAS".into();
+        } else if h.contains("idrac") {
+            dtype = DeviceType::Server;
+            hint = "Dell iDRAC".into();
+        } else if h.contains("ilo") {
+            dtype = DeviceType::Server;
+            hint = "HPE iLO".into();
+        } else if h.contains("openwrt") {
+            dtype = DeviceType::Router;
+            hint = "OpenWrt".into();
+        } else if h.contains("pfsense") {
+            dtype = DeviceType::Firewall;
+            hint = "Netgate pfSense".into();
+        } else if h.contains("opnsense") {
+            dtype = DeviceType::Firewall;
+            hint = "OPNsense".into();
+        }
+    }
 
     if let Some(banner) = ssh_banner {
         let lower = banner.to_ascii_lowercase();
@@ -585,6 +852,143 @@ async fn grab_ssh_banner(addr: SocketAddr, timeout: Duration) -> Option<String> 
     (!sanitized.is_empty()).then_some(sanitized)
 }
 
+pub async fn resolve_hostname(ip: Ipv4Addr) -> Option<String> {
+    let ip_str = ip.to_string();
+    let res = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::task::spawn_blocking(move || resolve_hostname_blocking(ip)),
+    )
+    .await
+    .ok()?
+    .ok()??;
+    let name = res.trim().trim_end_matches('.').to_string();
+    if name.is_empty() || name == ip_str {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+#[cfg(windows)]
+fn resolve_hostname_blocking(ip: Ipv4Addr) -> Option<String> {
+    use std::ffi::CStr;
+    use std::sync::Once;
+    use windows_sys::Win32::Networking::WinSock::{
+        getnameinfo, AF_INET, IN_ADDR, IN_ADDR_0, NI_NAMEREQD, SOCKADDR, SOCKADDR_IN,
+    };
+    static WSA_INIT: Once = Once::new();
+    WSA_INIT.call_once(|| {
+        let _ = UdpSocket::bind("127.0.0.1:0");
+    });
+    let mut sa = SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: 0,
+        sin_addr: IN_ADDR {
+            S_un: IN_ADDR_0 {
+                S_addr: u32::from_ne_bytes(ip.octets()),
+            },
+        },
+        sin_zero: [0; 8],
+    };
+    let mut host = [0u8; 256];
+    let status = unsafe {
+        getnameinfo(
+            (&mut sa as *mut SOCKADDR_IN).cast::<SOCKADDR>(),
+            std::mem::size_of::<SOCKADDR_IN>() as i32,
+            host.as_mut_ptr(),
+            host.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            NI_NAMEREQD as i32,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let cstr = unsafe { CStr::from_ptr(host.as_ptr().cast()) };
+    cstr.to_str().ok().map(str::to_string)
+}
+
+#[cfg(unix)]
+fn resolve_hostname_blocking(ip: Ipv4Addr) -> Option<String> {
+    use std::ffi::CStr;
+    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    sa.sin_family = libc::AF_INET as libc::sa_family_t;
+    sa.sin_addr = libc::in_addr {
+        s_addr: u32::from_ne_bytes(ip.octets()),
+    };
+    let mut host = [0i8; 256];
+    let status = unsafe {
+        libc::getnameinfo(
+            (&mut sa as *mut libc::sockaddr_in).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            host.as_mut_ptr().cast(),
+            host.len() as libc::socklen_t,
+            std::ptr::null_mut(),
+            0,
+            libc::NI_NAMEREQD,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let cstr = unsafe { CStr::from_ptr(host.as_ptr()) };
+    cstr.to_str().ok().map(str::to_string)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn resolve_hostname_blocking(_ip: Ipv4Addr) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+async fn send_arp(ip: Ipv4Addr) -> Option<(String, u32)> {
+    if ip.is_loopback() {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || {
+        use windows_sys::Win32::NetworkManagement::IpHelper::SendARP;
+        let started = Instant::now();
+        let mut mac_buf = [0u8; 6];
+        let mut len: u32 = mac_buf.len() as u32;
+        let ret = unsafe {
+            SendARP(
+                u32::from_ne_bytes(ip.octets()),
+                0,
+                mac_buf.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if ret != 0 || len != 6 {
+            return None;
+        }
+        let elapsed = started.elapsed().as_millis() as u32;
+        let raw = format!(
+            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+            mac_buf[0], mac_buf[1], mac_buf[2], mac_buf[3], mac_buf[4], mac_buf[5]
+        );
+        normalize_mac(&raw).map(|mac| (mac, elapsed))
+    })
+    .await
+    .ok()?
+}
+
+#[cfg(not(windows))]
+async fn ping_once(ip: Ipv4Addr) -> Option<u32> {
+    if ip.is_loopback() {
+        return None;
+    }
+    let started = Instant::now();
+    let mut cmd = tokio::process::Command::new("ping");
+    cmd.arg("-c").arg("1").arg("-W").arg("1").arg(ip.to_string());
+    cmd.kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_millis(600), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    out.status.success().then(|| started.elapsed().as_millis() as u32)
+}
+
 pub async fn scan_network(
     targets: &[Ipv4Addr],
     ports: &[u16],
@@ -658,17 +1062,97 @@ pub async fn scan_network(
         }
     }
 
-    let arp = read_arp_table().await;
-    let mut hosts = Vec::new();
+    let mut arp_macs: HashMap<Ipv4Addr, String> = HashMap::new();
+    let mut arp_rtts: HashMap<Ipv4Addr, u32> = HashMap::new();
+
+    #[cfg(windows)]
+    {
+        let arp_sem = Arc::new(Semaphore::new(32));
+        let mut arp_tasks = tokio::task::JoinSet::new();
+        for &(ip, _, _, _, _) in &probed {
+            if ip.is_loopback() {
+                continue;
+            }
+            let sem = arp_sem.clone();
+            arp_tasks.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                let (mac, rtt) = send_arp(ip).await?;
+                Some((ip, mac, rtt))
+            });
+        }
+        while let Some(res) = arp_tasks.join_next().await {
+            if let Ok(Some((ip, mac, rtt))) = res {
+                arp_macs.insert(ip, mac);
+                arp_rtts.insert(ip, rtt);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let ping_sem = Arc::new(Semaphore::new(32));
+        let mut ping_tasks = tokio::task::JoinSet::new();
+        for &(ip, ref open_ports, refused, _, _) in &probed {
+            if ip.is_loopback() || !open_ports.is_empty() || refused {
+                continue;
+            }
+            let sem = ping_sem.clone();
+            ping_tasks.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                let rtt = ping_once(ip).await?;
+                Some((ip, rtt))
+            });
+        }
+        while let Some(res) = ping_tasks.join_next().await {
+            if let Ok(Some((ip, rtt))) = res {
+                arp_rtts.insert(ip, rtt);
+            }
+        }
+    }
+
+    for (ip, mac) in read_arp_table().await {
+        arp_macs.entry(ip).or_insert(mac);
+    }
+
+    let mut active = Vec::new();
     for (ip, open_ports, refused, latency_ms, ssh_banner) in probed {
-        let mac = arp.get(&ip).cloned();
-        if open_ports.is_empty() && !refused && mac.is_none() {
+        let mac = arp_macs.get(&ip).cloned();
+        let latency = latency_ms.or_else(|| arp_rtts.get(&ip).copied());
+        if open_ports.is_empty() && !refused && mac.is_none() && latency.is_none() {
             continue;
         }
-        let (vendor, device_type, device_hint) =
-            classify_device(mac.as_deref(), &open_ports, ssh_banner.as_deref());
+        active.push((ip, open_ports, latency, ssh_banner, mac));
+    }
+
+    let dns_sem = Arc::new(Semaphore::new(32));
+    let mut dns_tasks = tokio::task::JoinSet::new();
+    for &(ip, _, _, _, _) in &active {
+        let sem = dns_sem.clone();
+        dns_tasks.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok()?;
+            let name = resolve_hostname(ip).await?;
+            Some((ip, name))
+        });
+    }
+    let mut hostnames: HashMap<Ipv4Addr, String> = HashMap::new();
+    while let Some(res) = dns_tasks.join_next().await {
+        if let Ok(Some((ip, name))) = res {
+            hostnames.insert(ip, name);
+        }
+    }
+
+    let mut hosts = Vec::new();
+    for (ip, open_ports, latency_ms, ssh_banner, mac) in active {
+        let hostname = hostnames.get(&ip).cloned();
+        let (vendor, device_type, device_hint) = classify_device(
+            mac.as_deref(),
+            &open_ports,
+            ssh_banner.as_deref(),
+            hostname.as_deref(),
+        );
         hosts.push(DiscoveredHost {
             ip: ip.to_string(),
+            hostname,
             mac,
             vendor,
             device_type,
@@ -779,15 +1263,33 @@ IP address       HW type     Flags       HW address            Mask     Device
 
     #[test]
     fn classifies_devices_from_oui_banner_and_ports() {
-        let (v, t, h) = classify_device(Some("DC:A6:32:00:00:01"), &[22], Some("SSH-2.0-OpenSSH_8.4p1 Debian-5"));
+        let (v, t, h) = classify_device(
+            Some("DC:A6:32:00:00:01"),
+            &[22],
+            Some("SSH-2.0-OpenSSH_8.4p1 Debian-5"),
+            None,
+        );
         assert_eq!(v, "Raspberry Pi");
         assert_eq!(t, DeviceType::Sbc);
         assert_eq!(h, "Raspberry Pi OS");
 
-        let (v2, t2, h2) = classify_device(None, &[22, 8291], Some("SSH-2.0-ROSSSH"));
+        let (v2, t2, h2) = classify_device(None, &[22, 8291], Some("SSH-2.0-ROSSSH"), None);
         assert_eq!(v2, "MikroTik");
         assert_eq!(t2, DeviceType::Router);
         assert!(h2.contains("RouterOS"));
+
+        let (_, t3, h3) = classify_device(None, &[443], None, Some("pve-01.lan"));
+        assert_eq!(t3, DeviceType::Hypervisor);
+        assert_eq!(h3, "Proxmox VE");
+    }
+
+    #[test]
+    fn full_ieee_oui_database_covers_mal_mam_and_mas() {
+        assert!(oui_database_len() > 40_000, "got {}", oui_database_len());
+        let mas = lookup_oui("40:D8:55:0D:70:01").expect("MA-S entry");
+        assert_eq!(mas.vendor, "Avant Technologies");
+        let mal = lookup_oui("00:50:56:AA:BB:CC").expect("MA-L entry");
+        assert!(mal.vendor.contains("VMware"));
     }
 
     #[tokio::test]
@@ -797,5 +1299,6 @@ IP address       HW type     Flags       HW address            Mask     Device
         let results = scan_network(&[Ipv4Addr::LOCALHOST], &[port], 300).await;
         let hit = results.iter().find(|h| h.ip == "127.0.0.1").unwrap();
         assert!(hit.open_ports.contains(&port));
+        let _ = resolve_hostname(Ipv4Addr::LOCALHOST).await;
     }
 }
