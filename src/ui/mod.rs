@@ -99,17 +99,52 @@ mod tests {
         assert!(rt.find("footer-link").is_some());
         click(&mut rt, "nav-Scanner");
         assert_eq!(rt.state.sidebar_section, state::SidebarSection::Scanner);
-        click(&mut rt, "sidebar-open-scanner");
         assert!(rt.find("netscan-target").is_some());
         click(&mut rt, "scanner-subtab-creds");
         assert!(rt.find("cred-search").is_some());
-        let mut drawer_app = App::default();
-        drawer_app.apply_preview("tunnels");
-        let mut drt = Runtime::new(drawer_app, view, (1440.0, 900.0), Env::new(true, 1.0));
-        drt.frame(0.0);
-        click(&mut drt, "drawer-open-scanner");
-        assert!(!drt.state.drawer_open);
-        assert!(drt.find("netscan-target").is_some());
+        click(&mut rt, "nav-SFTP");
+        assert_eq!(
+            rt.state.active_tab().map(|t| t.kind),
+            Some(state::TabKind::Sftp)
+        );
+        click(&mut rt, "nav-Keychain");
+        assert_eq!(
+            rt.state.active_tab().map(|t| t.kind),
+            Some(state::TabKind::Keys)
+        );
+        click(&mut rt, "nav-Tunnels");
+        assert!(rt.state.drawer_open);
+        assert_eq!(rt.state.drawer_tab, state::DrawerTab::Tunnels);
+        click(&mut rt, "drawer-open-scanner");
+        assert!(!rt.state.drawer_open);
+        assert!(rt.find("netscan-target").is_some());
+    }
+
+    #[test]
+    fn rune_runtime_edits_and_deletes_saved_host() {
+        let mut app = App::default();
+        app.sessions.push(state::Session {
+            id: "Home Server".into(),
+            name: "Home Server".into(),
+            user: "admin".into(),
+            host: "192.168.2.30".into(),
+            port: 22,
+            folder: "HOME".into(),
+            ..Default::default()
+        });
+        app.expanded.push("HOME".into());
+        let mut rt = Runtime::new(app, view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("edit-session-Home Server").is_some());
+        click(&mut rt, "edit-session-Home Server");
+        assert!(rt.state.tabs.is_empty());
+        assert_eq!(
+            rt.state.profile.as_ref().and_then(|f| f.editing.as_deref()),
+            Some("Home Server")
+        );
+        click(&mut rt, "profile-delete");
+        assert!(rt.state.sessions.is_empty());
+        assert!(rt.state.profile.is_none());
     }
 
     fn terminal_size_in(window: (f32, f32)) -> (u16, u16) {

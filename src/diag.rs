@@ -202,7 +202,8 @@ pub async fn ping(host: &str, count: u8, timeout_ms: u64) -> Result<PingResult> 
         cmd.arg("-n")
             .arg(count.to_string())
             .arg("-w")
-            .arg(timeout_ms.clamp(100, 30_000).to_string());
+            .arg(timeout_ms.clamp(100, 30_000).to_string())
+            .creation_flags(0x0800_0000);
     }
     #[cfg(not(windows))]
     {

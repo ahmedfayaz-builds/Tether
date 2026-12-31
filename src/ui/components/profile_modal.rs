@@ -137,9 +137,30 @@ fn profile_view<'a>(app: &'a App, form: &'a ProfileForm) -> El {
                 .truncate(),
         );
     }
+    let delete_btn = if let Some(old_name) = form.editing.clone() {
+        el().key("profile-delete")
+            .role("button")
+            .label("Delete host")
+            .focusable(true)
+            .focus_on_press()
+            .press_on_return()
+            .cursor(Cursor::Pointer)
+            .h(34.0)
+            .px(12.0)
+            .center()
+            .radius(theme::RADIUS_SM)
+            .fill(p.error.alpha(0.12))
+            .border(1.0, p.error.alpha(0.35))
+            .hover_fill(p.error.alpha(0.22))
+            .on_press(move |s: &mut App| s.delete_session(&old_name))
+            .child(text("Delete").font(theme::BODY_MED).color(p.error))
+    } else {
+        el().size(0.0, 0.0)
+    };
     footer = footer.child(
         row()
             .gap(8.0)
+            .child(delete_btn)
             .child(secondary_button(&p, "Cancel").on_press(|s: &mut App| s.profile = None))
             .child(primary_button(&p, "Save profile").on_press(|s: &mut App| s.save_profile())),
     );

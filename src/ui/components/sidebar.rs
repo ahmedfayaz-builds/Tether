@@ -1,6 +1,6 @@
 use super::{dot, glyph, pill, protocol_tile, status_color};
 use crate::ui::icons;
-use crate::ui::state::{App, DrawerTab, SidebarSection};
+use crate::ui::state::{App, SidebarSection};
 use crate::ui::theme::{self};
 use rune::{col, el, row, text, text_input, Align, Color, Cursor, El, ScrollSpec};
 
@@ -106,7 +106,7 @@ fn section_nav(app: &App) -> El {
                     Color::TRANSPARENT
                 })
                 .hover_fill(p.card_hover)
-                .on_press(move |s: &mut App| s.sidebar_section = section)
+                .on_press(move |s: &mut App| s.select_sidebar_section(section))
                 .child(
                     row()
                         .gap(10.0)
@@ -288,6 +288,7 @@ fn hosts_body(app: &App) -> El {
         }
         for session in rows {
             let name = session.name.clone();
+            let edit_name = session.name.clone();
             let selected = app.selected_session.as_deref() == Some(session.name.as_str());
             let status = status_color(&p, session.status);
             let row_bg = if selected {
@@ -296,40 +297,66 @@ fn hosts_body(app: &App) -> El {
                 Color::TRANSPARENT
             };
             list = list.child(
-                el().key(format!("session-{}", session.name))
-                    .role("button")
-                    .focusable(true)
-                    .focus_on_press()
-                    .cursor(Cursor::Pointer)
+                row()
+                    .key(format!("session-row-{}", session.name))
                     .w_full()
                     .h(48.0)
-                    .px(8.0)
-                    .gap(10.0)
+                    .px(6.0)
+                    .gap(4.0)
                     .center_y()
                     .radius(theme::RADIUS_SM)
                     .fill(row_bg)
                     .hover_fill(p.card_hover)
-                    .on_press(move |s: &mut App| s.open_session(&name))
-                    .child(protocol_tile(&p, session.protocol, 24.0, 0.0))
                     .child(
-                        col()
+                        el().key(format!("session-{}", session.name))
+                            .role("button")
+                            .label(format!("Connect to {}", session.name))
+                            .focusable(true)
+                            .focus_on_press()
+                            .cursor(Cursor::Pointer)
                             .grow(1.0)
                             .min_w(0.0)
-                            .gap(2.0)
+                            .h_full()
+                            .px(2.0)
+                            .gap(10.0)
+                            .center_y()
+                            .on_press(move |s: &mut App| s.open_session(&name))
+                            .child(protocol_tile(&p, session.protocol, 24.0, 0.0))
                             .child(
-                                text(session.name.clone())
-                                    .font(theme::BODY_MED)
-                                    .color(p.text)
-                                    .truncate(),
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(2.0)
+                                    .child(
+                                        text(session.name.clone())
+                                            .font(theme::BODY_MED)
+                                            .color(p.text)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        text(session.endpoint())
+                                            .font(theme::TINY)
+                                            .color(p.muted)
+                                            .truncate(),
+                                    ),
                             )
-                            .child(
-                                text(session.endpoint())
-                                    .font(theme::TINY)
-                                    .color(p.muted)
-                                    .truncate(),
-                            ),
+                            .child(dot(status, 7.0)),
                     )
-                    .child(dot(status, 7.0)),
+                    .child(
+                        el().key(format!("edit-session-{}", session.name))
+                            .role("button")
+                            .label(format!("Edit {}", session.name))
+                            .help("Edit host")
+                            .focusable(true)
+                            .focus_on_press()
+                            .cursor(Cursor::Pointer)
+                            .size(26.0, 26.0)
+                            .center()
+                            .radius(5.0)
+                            .hover_fill(p.border)
+                            .on_press(move |s: &mut App| s.open_profile(&edit_name))
+                            .child(glyph(&icons::EDIT, 13.0, p.muted)),
+                    ),
             );
         }
     }
@@ -465,17 +492,11 @@ fn scanner_body(app: &App) -> El {
             );
         }
     }
-    body = body
-        .child(
-            super::primary_button(&p, "Open network scanner")
-                .key("sidebar-open-scanner")
-                .on_press(|s: &mut App| s.open_scanner_tab()),
-        )
-        .child(
-            super::secondary_button(&p, "Default credentials")
-                .key("sidebar-open-creds")
-                .on_press(|s: &mut App| s.open_credentials_tab()),
-        );
+    body = body.child(
+        super::secondary_button(&p, "Default credentials")
+            .key("sidebar-open-creds")
+            .on_press(|s: &mut App| s.open_credentials_tab()),
+    );
     col()
         .key("sidebar-scanner")
         .w_full()
@@ -561,11 +582,6 @@ fn sftp_body(app: &App) -> El {
                 .child(text(entry.size_label()).font(theme::TINY).color(p.muted)),
         );
     }
-    body = body.child(
-        super::secondary_button(&p, "Open SFTP files")
-            .key("sidebar-open-sftp-tab")
-            .on_press(|s: &mut App| s.open_sftp_tab()),
-    );
     col()
         .key("sidebar-sftp")
         .w_full()
@@ -620,12 +636,6 @@ fn tunnels_body(app: &App) -> El {
                 .child(text(tunnel.kind.label()).font(theme::TINY).color(p.muted)),
         );
     }
-    body = body.child(
-        super::secondary_button(&p, "Open tunnels & diagnostics").on_press(|s: &mut App| {
-            s.drawer_open = true;
-            s.drawer_tab = DrawerTab::Tunnels;
-        }),
-    );
     col()
         .key("sidebar-tunnels")
         .w_full()
@@ -687,9 +697,6 @@ fn keys_body(app: &App) -> El {
                 ),
         );
     }
-    body = body.child(
-        super::secondary_button(&p, "Open keychain").on_press(|s: &mut App| s.open_keys_tab()),
-    );
     col()
         .key("sidebar-keys")
         .w_full()

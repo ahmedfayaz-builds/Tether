@@ -237,6 +237,10 @@ fn spawn_proxy_command(command: &str) -> Result<CommandStream> {
         c.args(["-c", command]);
         c
     };
+    #[cfg(windows)]
+    {
+        process.creation_flags(0x0800_0000);
+    }
     let mut child = process
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -1241,6 +1245,10 @@ async fn run_local_session(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        command.creation_flags(0x0800_0000);
+    }
     let mut child = command
         .spawn()
         .with_context(|| format!("spawn local shell {program}"))?;

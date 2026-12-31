@@ -1492,6 +1492,7 @@ pub struct Toast {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaletteAction {
     OpenSession(String),
+    EditSession(String),
     SelectTab(usize),
     RunSnippet(usize),
     NewProfile,
@@ -2084,6 +2085,21 @@ impl App {
         });
         self.next_id += 1;
         self.active_tab = self.tabs.len() - 1;
+    }
+
+    pub fn select_sidebar_section(&mut self, section: SidebarSection) {
+        self.sidebar_section = section;
+        match section {
+            SidebarSection::Scanner => self.open_scanner_tab(),
+            SidebarSection::Sftp => self.open_sftp_tab(),
+            SidebarSection::Tunnels => {
+                self.drawer_open = true;
+                self.drawer_tab = DrawerTab::Tunnels;
+            }
+            SidebarSection::Keys => self.open_keys_tab(),
+            SidebarSection::KnownHosts => self.refresh_known_hosts(),
+            SidebarSection::Hosts | SidebarSection::Snippets => {}
+        }
     }
 
     pub fn open_scanner_tab(&mut self) {
@@ -4405,6 +4421,27 @@ impl App {
         }
     }
 
+    pub fn delete_session(&mut self, name: &str) {
+        let Some(pos) = self.sessions.iter().position(|s| s.name == name) else {
+            return;
+        };
+        self.sessions.remove(pos);
+        if self.selected_session.as_deref() == Some(name) {
+            self.selected_session = None;
+        }
+        self.ephemeral_passwords.remove(name);
+        if self
+            .profile
+            .as_ref()
+            .and_then(|f| f.editing.as_deref())
+            == Some(name)
+        {
+            self.profile = None;
+        }
+        self.persist();
+        self.toast(format!("Deleted host {name}"), ToastTone::Info);
+    }
+
     pub fn save_profile(&mut self) {
         let Some(form) = self.profile.as_ref() else {
             return;
@@ -4746,6 +4783,13 @@ impl App {
                 icon: session.protocol.icon(),
                 action: PaletteAction::OpenSession(session.name.clone()),
             });
+            items.push(PaletteItem {
+                group: "Hosts",
+                label: format!("Edit {}", session.name),
+                hint: "Edit saved profile".into(),
+                icon: &icons::EDIT,
+                action: PaletteAction::EditSession(session.name.clone()),
+            });
         }
         for (index, tab) in self.tabs.iter().enumerate() {
             items.push(PaletteItem {
@@ -4953,6 +4997,7 @@ impl App {
         self.palette_query.replace_text("");
         match action {
             PaletteAction::OpenSession(name) => self.open_session(&name),
+            PaletteAction::EditSession(name) => self.open_profile(&name),
             PaletteAction::SelectTab(index) => self.select_tab(index),
             PaletteAction::RunSnippet(index) => {
                 let _ = self.run_snippet(index);
@@ -6737,5 +6782,26 @@ mod tests {
         assert_eq!(form.user.text, "root");
         assert_eq!(form.port.text, "22");
         assert_eq!(form.password.text, "calvin");
+    }
+
+    #[test]
+    fn delete_session_removes_host_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path().join("sessions.toml"));
+        let mut app = App::from_config(Some(store.clone()), AppConfig::default());
+        app.open_profile_with_credential("raspberry-pi", Some("192.168.1.50"));
+        app.save_profile();
+        let name = app.sessions[0].name.clone();
+        assert_eq!(app.sessions.len(), 1);
+        app.open_profile(&name);
+        assert_eq!(
+            app.profile.as_ref().and_then(|f| f.editing.as_deref()),
+            Some(name.as_str())
+        );
+        app.delete_session(&name);
+        assert!(app.sessions.is_empty());
+        assert!(app.profile.is_none());
+        let reloaded = store.load().unwrap();
+        assert!(reloaded.sessions.is_empty());
     }
 }
