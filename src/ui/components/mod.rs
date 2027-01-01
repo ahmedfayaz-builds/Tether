@@ -42,6 +42,7 @@ pub fn protocol_color(p: &Palette, protocol: Protocol) -> Color {
         Protocol::Local => p.accent,
         Protocol::Telnet => p.success,
         Protocol::Scanner => p.blue,
+        Protocol::Tunnels => p.accent,
         Protocol::Keys => p.purple,
         Protocol::Settings => p.muted,
     }
@@ -375,6 +376,7 @@ fn main_workspace<'a>(app: &'a App) -> El {
         TabKind::Terminal => terminal_pane::view(app),
         TabKind::Sftp => sftp_drawer::center_view(app),
         TabKind::Scanner => scanner_view::view(app),
+        TabKind::Tunnels => tunnels_drawer::center_view(app),
         TabKind::Keys => keygen_view::view(app),
         TabKind::Settings => settings_view::view(app),
     }
@@ -507,26 +509,53 @@ fn footer_bar<'a>(app: &'a App) -> El {
             .color(p.muted),
         )
         .child(
-            el().key("footer-link")
-                .role("link")
-                .label("ahmedfayaz.com")
-                .help("Open https://ahmedfayaz.com")
-                .focusable(true)
-                .focus_on_press()
-                .press_on_return()
-                .cursor(Cursor::Pointer)
-                .h(22.0)
-                .px(6.0)
-                .radius(4.0)
+            row()
+                .gap(6.0)
                 .center_y()
-                .hover_fill(p.card_hover)
-                .on_press(|s: &mut App| s.open_external_url("https://ahmedfayaz.com"))
                 .child(
-                    row()
-                        .gap(5.0)
+                    el().key("footer-kofi")
+                        .role("link")
+                        .label("Support on Ko-fi")
+                        .help("Support on Ko-fi (ko-fi.com/F7J22B3NTP)")
+                        .focusable(true)
+                        .focus_on_press()
+                        .press_on_return()
+                        .cursor(Cursor::Pointer)
+                        .size(24.0, 22.0)
+                        .radius(4.0)
+                        .center()
+                        .hover_fill(p.card_hover)
+                        .on_press(|s: &mut App| {
+                            s.open_external_url("https://ko-fi.com/F7J22B3NTP")
+                        })
+                        .child(glyph(&icons::KOFI, 14.0, Color::srgb(0xFF5E5B))),
+                )
+                .child(
+                    el().key("footer-link")
+                        .role("link")
+                        .label("ahmedfayaz.com")
+                        .help("Open https://ahmedfayaz.com")
+                        .focusable(true)
+                        .focus_on_press()
+                        .press_on_return()
+                        .cursor(Cursor::Pointer)
+                        .h(22.0)
+                        .px(6.0)
+                        .radius(4.0)
                         .center_y()
-                        .child(text("ahmedfayaz.com").font(theme::TINY).color(p.text_secondary))
-                        .child(glyph(&icons::EXTERNAL_LINK, 11.0, p.muted)),
+                        .hover_fill(p.card_hover)
+                        .on_press(|s: &mut App| s.open_external_url("https://ahmedfayaz.com"))
+                        .child(
+                            row()
+                                .gap(5.0)
+                                .center_y()
+                                .child(
+                                    text("ahmedfayaz.com")
+                                        .font(theme::TINY)
+                                        .color(p.text_secondary),
+                                )
+                                .child(glyph(&icons::EXTERNAL_LINK, 11.0, p.muted)),
+                        ),
                 ),
         )
 }

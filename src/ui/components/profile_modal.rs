@@ -724,7 +724,7 @@ fn network_tab<'a>(app: &'a App, form: &'a ProfileForm) -> El {
                 )
                 .child(forwards)
                 .child(
-                    text("Start, stop or add forwards in the Tunnels & diagnostics drawer.")
+                    text("Start, stop or add forwards in the Tunnels tab.")
                         .font(theme::TINY)
                         .color(p.muted),
                 ),

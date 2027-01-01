@@ -96,28 +96,42 @@ mod tests {
     fn rune_runtime_renders_footer_scanner_and_credentials() {
         let mut rt = Runtime::new(App::default(), view, (1440.0, 900.0), Env::new(true, 1.0));
         rt.frame(0.0);
+        assert!(rt.find("footer-kofi").is_some());
         assert!(rt.find("footer-link").is_some());
         click(&mut rt, "nav-Scanner");
         assert_eq!(rt.state.sidebar_section, state::SidebarSection::Scanner);
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert!(!rt.state.drawer_open);
         assert!(rt.find("netscan-target").is_some());
         click(&mut rt, "scanner-subtab-creds");
         assert!(rt.find("cred-search").is_some());
         click(&mut rt, "nav-SFTP");
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert!(!rt.state.drawer_open);
         assert_eq!(
             rt.state.active_tab().map(|t| t.kind),
             Some(state::TabKind::Sftp)
         );
+        click(&mut rt, "nav-Tunnels");
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert!(!rt.state.drawer_open);
+        assert_eq!(
+            rt.state.active_tab().map(|t| t.kind),
+            Some(state::TabKind::Tunnels)
+        );
+        assert!(rt.find("tunnels-view").is_some());
+        assert!(rt.find("scan-host").is_some());
         click(&mut rt, "nav-Keychain");
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert!(!rt.state.drawer_open);
         assert_eq!(
             rt.state.active_tab().map(|t| t.kind),
             Some(state::TabKind::Keys)
         );
-        click(&mut rt, "nav-Tunnels");
-        assert!(rt.state.drawer_open);
-        assert_eq!(rt.state.drawer_tab, state::DrawerTab::Tunnels);
-        click(&mut rt, "drawer-open-scanner");
+        click(&mut rt, "nav-Hosts");
+        assert!(rt.state.tabs.is_empty());
         assert!(!rt.state.drawer_open);
-        assert!(rt.find("netscan-target").is_some());
+        assert!(rt.find("welcome").is_some());
     }
 
     #[test]
@@ -251,6 +265,7 @@ mod tests {
 }
 
 pub fn run() -> anyhow::Result<i32> {
+    let _ = rune::set_app_icon(include_bytes!("../../assets/icon.png"));
     rune::run(AppSpec::<App> {
         scenes: SCENES,
         fonts: FONTS,

@@ -37,6 +37,7 @@ pub enum Protocol {
     Local,
     Telnet,
     Scanner,
+    Tunnels,
     Keys,
     Settings,
 }
@@ -50,6 +51,7 @@ impl Protocol {
             Self::Local => "Local",
             Self::Telnet => "Telnet",
             Self::Scanner => "Scanner",
+            Self::Tunnels => "Tunnels",
             Self::Keys => "Keys",
             Self::Settings => "Settings",
         }
@@ -63,6 +65,7 @@ impl Protocol {
             Self::Local => "LOC",
             Self::Telnet => "TEL",
             Self::Scanner => "NET",
+            Self::Tunnels => "TUN",
             Self::Keys => "KEY",
             Self::Settings => "SET",
         }
@@ -73,6 +76,7 @@ impl Protocol {
             Self::Serial => &icons::USB,
             Self::Local => &icons::TERMINAL,
             Self::Scanner => &icons::RADAR,
+            Self::Tunnels => &icons::TUNNEL,
             Self::Keys => &icons::KEY,
             Self::Settings => &icons::SLIDERS,
             Self::Sftp => &icons::FOLDER,
@@ -378,6 +382,7 @@ pub enum TabKind {
     Terminal,
     Sftp,
     Scanner,
+    Tunnels,
     Keys,
     Settings,
 }
@@ -1961,10 +1966,7 @@ impl App {
             "sftp-tab" => self.open_sftp_tab(),
             "scanner" => self.open_scanner_tab(),
             "credentials" => self.open_credentials_tab(),
-            "tunnels" => {
-                self.drawer_open = true;
-                self.drawer_tab = DrawerTab::Tunnels;
-            }
+            "tunnels" => self.open_tunnels_tab(),
             "palette" => {
                 self.palette_open = true;
                 self.palette_query.replace_text("");
@@ -2045,13 +2047,31 @@ impl App {
         self.active_tab = self.tabs.len() - 1;
     }
 
-    pub fn open_settings_tab(&mut self) {
-        if let Some(index) = self.tabs.iter().position(|t| t.kind == TabKind::Settings) {
+    fn close_tool_tabs(&mut self) {
+        self.tabs.retain(|t| t.kind == TabKind::Terminal);
+        self.active_tab = if self.tabs.is_empty() {
+            0
+        } else {
+            self.active_tab.min(self.tabs.len() - 1)
+        };
+    }
+
+    fn open_tool_tab(&mut self, tab: UiTab) {
+        self.drawer_open = false;
+        let kind = tab.kind;
+        self.tabs.retain(|t| t.kind == TabKind::Terminal || t.kind == kind);
+        if let Some(index) = self.tabs.iter().position(|t| t.kind == kind) {
             self.active_tab = index;
             return;
         }
-        self.tabs.push(UiTab {
-            id: self.next_id,
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+    }
+
+    pub fn open_settings_tab(&mut self) {
+        let id = self.alloc_id();
+        self.open_tool_tab(UiTab {
+            id,
             title: "Settings".into(),
             subtitle: "Appearance, terminal, keybindings, security".into(),
             protocol: Protocol::Settings,
@@ -2062,17 +2082,12 @@ impl App {
             active_pane: 0,
             profile: None,
         });
-        self.next_id += 1;
-        self.active_tab = self.tabs.len() - 1;
     }
 
     pub fn open_keys_tab(&mut self) {
-        if let Some(index) = self.tabs.iter().position(|t| t.kind == TabKind::Keys) {
-            self.active_tab = index;
-            return;
-        }
-        self.tabs.push(UiTab {
-            id: self.next_id,
+        let id = self.alloc_id();
+        self.open_tool_tab(UiTab {
+            id,
             title: "Keys & Agent".into(),
             subtitle: "PPK · OpenSSH · agent".into(),
             protocol: Protocol::Keys,
@@ -2083,22 +2098,39 @@ impl App {
             active_pane: 0,
             profile: None,
         });
-        self.next_id += 1;
-        self.active_tab = self.tabs.len() - 1;
+    }
+
+    pub fn open_tunnels_tab(&mut self) {
+        let id = self.alloc_id();
+        self.open_tool_tab(UiTab {
+            id,
+            title: "Tunnels".into(),
+            subtitle: "Port forwards · diagnostics · port scan · Wake-on-LAN".into(),
+            protocol: Protocol::Tunnels,
+            status: Status::Idle,
+            kind: TabKind::Tunnels,
+            panes: Vec::new(),
+            layout: None,
+            active_pane: 0,
+            profile: None,
+        });
     }
 
     pub fn select_sidebar_section(&mut self, section: SidebarSection) {
         self.sidebar_section = section;
+        self.drawer_open = false;
         match section {
             SidebarSection::Scanner => self.open_scanner_tab(),
             SidebarSection::Sftp => self.open_sftp_tab(),
-            SidebarSection::Tunnels => {
-                self.drawer_open = true;
-                self.drawer_tab = DrawerTab::Tunnels;
-            }
+            SidebarSection::Tunnels => self.open_tunnels_tab(),
             SidebarSection::Keys => self.open_keys_tab(),
-            SidebarSection::KnownHosts => self.refresh_known_hosts(),
-            SidebarSection::Hosts | SidebarSection::Snippets => {}
+            SidebarSection::KnownHosts => {
+                self.close_tool_tabs();
+                self.refresh_known_hosts();
+            }
+            SidebarSection::Hosts | SidebarSection::Snippets => {
+                self.close_tool_tabs();
+            }
         }
     }
 
@@ -2113,12 +2145,9 @@ impl App {
     }
 
     fn open_or_focus_scanner_tab(&mut self) {
-        if let Some(index) = self.tabs.iter().position(|t| t.kind == TabKind::Scanner) {
-            self.active_tab = index;
-            return;
-        }
-        self.tabs.push(UiTab {
-            id: self.next_id,
+        let id = self.alloc_id();
+        self.open_tool_tab(UiTab {
+            id,
             title: "Scanner".into(),
             subtitle: "Network discovery · MAC OUI · default credentials".into(),
             protocol: Protocol::Scanner,
@@ -2129,8 +2158,6 @@ impl App {
             active_pane: 0,
             profile: None,
         });
-        self.next_id += 1;
-        self.active_tab = self.tabs.len() - 1;
     }
 
     pub fn open_external_url(&mut self, url: &str) {
@@ -2414,14 +2441,6 @@ impl App {
     }
 
     pub fn open_sftp_tab(&mut self) {
-        if let Some(index) = self.tabs.iter().position(|t| t.kind == TabKind::Sftp) {
-            self.active_tab = index;
-            if self.sftp_remote_entries.is_empty() && self.sftp_remote_error.is_none() {
-                let tab_id = self.tabs[index].id;
-                self.sftp_list(tab_id, ".".into());
-            }
-            return;
-        }
         let profile = self
             .tabs
             .get(self.active_tab)
@@ -2433,8 +2452,8 @@ impl App {
                     .and_then(|name| self.sessions.iter().find(|s| s.name == name))
                     .map(|s| s.to_profile())
             });
-        let id = self.next_id;
-        self.tabs.push(UiTab {
+        let id = self.alloc_id();
+        self.open_tool_tab(UiTab {
             id,
             title: "SFTP".into(),
             subtitle: if profile.is_some() {
@@ -2454,11 +2473,12 @@ impl App {
             active_pane: 0,
             profile,
         });
-        self.next_id += 1;
-        self.active_tab = self.tabs.len() - 1;
-        self.drawer_open = false;
-        if self.tabs[self.active_tab].profile.is_some() {
-            self.sftp_list(id, ".".into());
+        if self.sftp_remote_entries.is_empty()
+            && self.sftp_remote_error.is_none()
+            && self.tabs[self.active_tab].profile.is_some()
+        {
+            let tab_id = self.tabs[self.active_tab].id;
+            self.sftp_list(tab_id, ".".into());
         }
     }
 
@@ -5014,10 +5034,7 @@ impl App {
             PaletteAction::OpenScanner => self.open_scanner_tab(),
             PaletteAction::OpenCredentials => self.open_credentials_tab(),
             PaletteAction::OpenWebsite => self.open_external_url("https://ahmedfayaz.com"),
-            PaletteAction::OpenTunnels => {
-                self.drawer_open = true;
-                self.drawer_tab = DrawerTab::Tunnels;
-            }
+            PaletteAction::OpenTunnels => self.open_tunnels_tab(),
             PaletteAction::OpenKeys => self.open_keys_tab(),
             PaletteAction::OpenSettings => {
                 self.open_settings_tab();
@@ -5869,6 +5886,32 @@ mod tests {
     }
 
     #[test]
+    fn tool_navigation_replaces_tool_tabs_and_preserves_terminals() {
+        let mut app = App::default();
+        app.apply_preview("terminal");
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].kind, TabKind::Terminal);
+
+        for (section, expected_kind) in [
+            (SidebarSection::Scanner, TabKind::Scanner),
+            (SidebarSection::Sftp, TabKind::Sftp),
+            (SidebarSection::Tunnels, TabKind::Tunnels),
+            (SidebarSection::Keys, TabKind::Keys),
+        ] {
+            app.select_sidebar_section(section);
+            assert_eq!(app.tabs.len(), 2, "expected 1 terminal + 1 tool tab for {section:?}");
+            assert_eq!(app.tabs[0].kind, TabKind::Terminal);
+            assert_eq!(app.active_tab().unwrap().kind, expected_kind);
+            assert!(!app.drawer_open);
+        }
+
+        app.select_sidebar_section(SidebarSection::Hosts);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].kind, TabKind::Terminal);
+        assert!(!app.drawer_open);
+    }
+
+    #[test]
     fn preview_scenes_open_clean_views_and_themes() {
         let mut app = App::default();
         app.apply_preview("settings-terminal");
@@ -5879,8 +5922,8 @@ mod tests {
         app.apply_preview("sftp-tab");
         assert_eq!(app.active_tab().unwrap().kind, TabKind::Sftp);
         app.apply_preview("tunnels");
-        assert_eq!(app.drawer_tab, DrawerTab::Tunnels);
-        assert!(app.drawer_open);
+        assert_eq!(app.active_tab().unwrap().kind, TabKind::Tunnels);
+        assert!(!app.drawer_open);
         app.apply_preview("palette");
         assert!(app.palette_open);
         app.apply_preview("profile");

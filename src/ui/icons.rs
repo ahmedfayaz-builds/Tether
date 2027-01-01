@@ -11,6 +11,11 @@ macro_rules! svg_icon {
 }
 
 svg_icon!(
+    TETHER_LOGO,
+    "tether-logo",
+    r#"<path d="M8.5 7h7M12 7v8" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/><circle cx="6" cy="7" r="2.6" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="18" cy="7" r="2.6" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="12" cy="17.5" r="2.6" fill="none" stroke="currentColor" stroke-width="2.1"/>"#
+);
+svg_icon!(
     TERMINAL,
     "tether-terminal",
     r#"<path d="M4 17l6-6-6-6M12 19h8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#
@@ -229,4 +234,9 @@ svg_icon!(
     EXTERNAL_LINK,
     "tether-external-link",
     r#"<path d="M14 4h6v6M20 4l-9 9M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+svg_icon!(
+    KOFI,
+    "tether-kofi",
+    r#"<path d="M17 8h1a4 4 0 110 8h-1M3 8h14v9a4 4 0 01-4 4H7a4 4 0 01-4-4V8z" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 12.2c-.8-.9-2.2-.8-2.8.2-.5.9-.2 2 .6 2.6L10 16.8l2.2-1.8c.8-.6 1.1-1.7.6-2.6-.6-1-2-1.1-2.8-.2z" fill="currentColor" stroke="none"/>"#
 );

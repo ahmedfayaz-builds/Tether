@@ -416,7 +416,8 @@ fn agent_panel<'a>(app: &'a App, p: &'a Palette) -> El {
                     "Generated keys can be loaded into the local agent to manage identities here.",
                 )
                 .font(theme::SMALL)
-                .color(p.muted),
+                .color(p.muted)
+                .wrap(),
             )
         } else {
             list

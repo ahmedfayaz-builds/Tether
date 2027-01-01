@@ -7,7 +7,14 @@ use rune::{el, row, text, Color, Cursor, El};
 pub fn view(app: &App) -> El {
     let p = app.palette();
 
-    let mark = glyph(&icons::TERMINAL, 18.0, p.accent);
+    let mark = el()
+        .key("tether-logo-badge")
+        .size(24.0, 24.0)
+        .radius(6.0)
+        .center()
+        .fill(p.accent.alpha(0.14))
+        .border(1.0, p.accent.alpha(0.32))
+        .child(glyph(&icons::TETHER_LOGO, 16.0, p.accent));
     let wordmark = row()
         .gap(8.0)
         .center_y()

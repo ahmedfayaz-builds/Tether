@@ -2,43 +2,66 @@ use super::{dot, field, glyph, icon_button, primary_button, secondary_button, sw
 use crate::ui::backend::ProbeState;
 use crate::ui::icons;
 use crate::ui::state::App;
-use crate::ui::theme::{self};
+use crate::ui::theme::{self, Palette};
 use rune::{col, el, row, text, Cursor, El, ScrollSpec};
 
-pub fn view(app: &App) -> El {
-    let p = app.palette();
-    let mut list = col().w_full().px(16.0).py(16.0).gap(16.0);
-
-    list = list.child(
-        row()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .child(
-                col()
-                    .gap(4.0)
-                    .child(text("Port forwards").font(theme::HEADING).color(p.text))
-                    .child(
-                        text(format!(
-                            "{} active · {} saved",
-                            app.tunnels.iter().filter(|t| t.active).count(),
-                            app.tunnels.len()
-                        ))
-                        .font(theme::SMALL)
-                        .color(p.muted),
-                    ),
-            )
-            .child(
-                secondary_button(&p, "Add forward")
-                    .on_press(|s: &mut App| s.open_tunnel_form(None)),
-            ),
-    );
+fn port_forwards_section(app: &App, p: &Palette, card_style: bool) -> El {
+    let mut section = col().w_full().gap(12.0);
+    if !card_style {
+        section = section.child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    col()
+                        .gap(4.0)
+                        .child(text("Port forwards").font(theme::HEADING).color(p.text))
+                        .child(
+                            text(format!(
+                                "{} active · {} saved",
+                                app.tunnels.iter().filter(|t| t.active).count(),
+                                app.tunnels.len()
+                            ))
+                            .font(theme::SMALL)
+                            .color(p.muted),
+                        ),
+                )
+                .child(
+                    secondary_button(p, "Add forward")
+                        .on_press(|s: &mut App| s.open_tunnel_form(None)),
+                ),
+        );
+    } else {
+        section = section.child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(glyph(&icons::TUNNEL, 16.0, p.muted))
+                        .child(text("Port forwards").font(theme::HEADING).color(p.text)),
+                )
+                .child(
+                    text(format!(
+                        "{} active · {} saved",
+                        app.tunnels.iter().filter(|t| t.active).count(),
+                        app.tunnels.len()
+                    ))
+                    .font(theme::SMALL)
+                    .color(p.muted),
+                ),
+        );
+    }
 
     if app.tunnels.is_empty() {
-        list = list.child(
+        section = section.child(
             col()
                 .w_full()
-                .py(12.0)
+                .py(if card_style { 8.0 } else { 12.0 })
                 .gap(4.0)
                 .child(
                     text("No port forwards")
@@ -48,7 +71,8 @@ pub fn view(app: &App) -> El {
                 .child(
                     text("Saved forwards from sessions.toml appear here.")
                         .font(theme::SMALL)
-                        .color(p.muted),
+                        .color(p.muted)
+                        .wrap(),
                 ),
         );
     }
@@ -56,7 +80,7 @@ pub fn view(app: &App) -> El {
     for tunnel in &app.tunnels {
         let id = tunnel.id;
         let active = tunnel.active;
-        list = list.child(
+        section = section.child(
             col()
                 .key(format!("tunnel-{}", tunnel.id))
                 .w_full()
@@ -82,17 +106,17 @@ pub fn view(app: &App) -> El {
                                 .color(p.muted),
                         )
                         .child(
-                            icon_button(&p, &icons::EDIT, "Edit forward", false)
+                            icon_button(p, &icons::EDIT, "Edit forward", false)
                                 .key(format!("tunnel-edit-{id}"))
                                 .on_press(move |s: &mut App| s.open_tunnel_form(Some(id))),
                         )
                         .child(
-                            icon_button(&p, &icons::TRASH, "Delete forward", false)
+                            icon_button(p, &icons::TRASH, "Delete forward", false)
                                 .key(format!("tunnel-delete-{id}"))
                                 .on_press(move |s: &mut App| s.delete_tunnel(id)),
                         )
                         .child(
-                            switch(&p, tunnel.active)
+                            switch(p, tunnel.active)
                                 .label("Toggle forward")
                                 .key(format!("tunnel-switch-{id}"))
                                 .on_press(move |s: &mut App| s.toggle_tunnel(id)),
@@ -128,9 +152,7 @@ pub fn view(app: &App) -> El {
                                 .color(p.muted),
                         )
                         .child(if active {
-                            text("running")
-                                .font(theme::TINY)
-                                .color(p.success)
+                            text("running").font(theme::TINY).color(p.success)
                         } else {
                             text("stopped").font(theme::TINY).color(p.muted)
                         }),
@@ -138,6 +160,18 @@ pub fn view(app: &App) -> El {
         );
     }
 
+    if card_style {
+        section
+            .px(16.0)
+            .py(16.0)
+            .radius(theme::RADIUS_LG)
+            .fill(p.card)
+    } else {
+        section
+    }
+}
+
+fn diagnostics_section(app: &App, p: &Palette, card_style: bool) -> El {
     let mut diag_rows = col().w_full().gap(8.0);
     if app.diag_rows.is_empty() {
         diag_rows = diag_rows.child(
@@ -181,17 +215,37 @@ pub fn view(app: &App) -> El {
         );
     }
 
-    let mut diag_card = col()
-        .w_full()
-        .pt(12.0)
-        .gap(10.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+    let mut diag_card = col().w_full().gap(10.0);
+    if !card_style {
+        diag_card = diag_card
+            .pt(12.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft);
+    }
+    diag_card = diag_card
         .child(
             row()
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(text("Diagnostics").font(theme::BODY_MED).color(p.text))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(if card_style {
+                            glyph(&icons::ACTIVITY, 16.0, p.muted)
+                        } else {
+                            el().size(0.0, 0.0)
+                        })
+                        .child(
+                            text("Diagnostics")
+                                .font(if card_style {
+                                    theme::HEADING
+                                } else {
+                                    theme::BODY_MED
+                                })
+                                .color(p.text),
+                        ),
+                )
                 .child(
                     text(if app.diag_running {
                         "Checking"
@@ -212,71 +266,42 @@ pub fn view(app: &App) -> El {
         );
     } else {
         diag_card = diag_card
-            .child(primary_button(&p, "Run checks").on_press(|s: &mut App| s.start_diagnostics()));
+            .child(primary_button(p, "Run checks").on_press(|s: &mut App| s.start_diagnostics()));
     }
-    list = list.child(diag_card);
 
-    list = list.child(
-        col()
-            .key("drawer-network-discovery")
-            .w_full()
+    if card_style {
+        diag_card
+            .px(16.0)
+            .py(16.0)
+            .radius(theme::RADIUS_LG)
+            .fill(p.card)
+    } else {
+        diag_card
+    }
+}
+
+fn port_scan_section(app: &App, p: &Palette, card_style: bool) -> El {
+    let mut scan = col().w_full().gap(10.0);
+    if !card_style {
+        scan = scan
             .pt(12.0)
-            .gap(8.0)
-            .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(text("Network discovery").font(theme::BODY_MED).color(p.text))
-                    .child(if app.netscan_hosts.is_empty() {
-                        el().size(0.0, 0.0)
-                    } else {
-                        text(format!("{} found", app.netscan_hosts.len()))
-                            .font(theme::TINY)
-                            .color(p.muted)
-                    }),
-            )
-            .child(
-                text("Scan LAN IPs with IEEE MAC OUI & default credentials.")
-                    .font(theme::SMALL)
-                    .color(p.muted)
-                    .wrap(),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .child(
-                        secondary_button(&p, "Network scanner")
-                            .key("drawer-open-scanner")
-                            .on_press(|s: &mut App| {
-                                s.drawer_open = false;
-                                s.open_scanner_tab();
-                            }),
-                    )
-                    .child(
-                        secondary_button(&p, "Defaults")
-                            .key("drawer-open-creds")
-                            .on_press(|s: &mut App| {
-                                s.drawer_open = false;
-                                s.open_credentials_tab();
-                            }),
-                    ),
-            ),
-    );
-
-    let mut scan = col()
-        .w_full()
-        .pt(12.0)
-        .gap(8.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+            .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft);
+    }
+    scan = scan
         .child(
             row()
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(text("Port scan").font(theme::BODY_MED).color(p.text))
+                .child(
+                    text("Port scan")
+                        .font(if card_style {
+                            theme::HEADING
+                        } else {
+                            theme::BODY_MED
+                        })
+                        .color(p.text),
+                )
                 .child(
                     text(if app.scan_running { "Scanning" } else { "" })
                         .font(theme::TINY)
@@ -288,21 +313,21 @@ pub fn view(app: &App) -> El {
                 .w_full()
                 .gap(8.0)
                 .child(
-                    super::field(&app.scan_host, "hostname or IP", theme::BODY, &p)
+                    super::field(&app.scan_host, "hostname or IP", theme::BODY, p)
                         .key("scan-host")
                         .h(36.0)
                         .on_edit(|s: &mut App| &mut s.scan_host)
                         .label("Scan host"),
                 )
                 .child(
-                    super::field(&app.scan_ports, "22,80,443", theme::MONO_SMALL, &p)
+                    super::field(&app.scan_ports, "22,80,443", theme::MONO_SMALL, p)
                         .key("scan-ports")
                         .h(36.0)
                         .on_edit(|s: &mut App| &mut s.scan_ports)
                         .label("Scan ports"),
                 ),
         )
-        .child(secondary_button(&p, "Scan ports").on_press(|s: &mut App| s.start_port_scan()));
+        .child(secondary_button(p, "Scan ports").on_press(|s: &mut App| s.start_port_scan()));
     for result in &app.scan_results {
         let (tone, label) = if result.open {
             (p.success, "open".to_string())
@@ -322,35 +347,219 @@ pub fn view(app: &App) -> El {
                 .child(text(label).font(theme::TINY).color(tone)),
         );
     }
-    list = list.child(scan);
-    list = list.child(
-        col()
-            .w_full()
+
+    if card_style {
+        scan.px(16.0)
+            .py(16.0)
+            .radius(theme::RADIUS_LG)
+            .fill(p.card)
+    } else {
+        scan
+    }
+}
+
+fn wol_section(app: &App, p: &Palette, card_style: bool) -> El {
+    let mut section = col().w_full().gap(10.0);
+    if !card_style {
+        section = section
             .pt(12.0)
-            .gap(8.0)
-            .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
-            .child(text("Wake-on-LAN").font(theme::BODY_MED).color(p.text))
-            .child(
-                col()
-                    .w_full()
-                    .gap(8.0)
-                    .child(
-                        super::field(&app.wol_mac, "MAC address", theme::MONO_SMALL, &p)
-                            .key("wol-mac")
-                            .h(36.0)
-                            .on_edit(|s: &mut App| &mut s.wol_mac)
-                            .label("MAC address"),
-                    )
-                    .child(
-                        super::field(&app.wol_target, "broadcast or IP", theme::MONO_SMALL, &p)
-                            .key("wol-target")
-                            .h(36.0)
-                            .on_edit(|s: &mut App| &mut s.wol_target)
-                            .label("Broadcast address"),
-                    ),
-            )
-            .child(secondary_button(&p, "Send magic packet").on_press(|s: &mut App| s.send_wol())),
-    );
+            .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft);
+    }
+    section = section
+        .child(
+            text("Wake-on-LAN")
+                .font(if card_style {
+                    theme::HEADING
+                } else {
+                    theme::BODY_MED
+                })
+                .color(p.text),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    super::field(&app.wol_mac, "MAC address", theme::MONO_SMALL, p)
+                        .key("wol-mac")
+                        .h(36.0)
+                        .on_edit(|s: &mut App| &mut s.wol_mac)
+                        .label("MAC address"),
+                )
+                .child(
+                    super::field(&app.wol_target, "broadcast or IP", theme::MONO_SMALL, p)
+                        .key("wol-target")
+                        .h(36.0)
+                        .on_edit(|s: &mut App| &mut s.wol_target)
+                        .label("Broadcast address"),
+                ),
+        )
+        .child(secondary_button(p, "Send magic packet").on_press(|s: &mut App| s.send_wol()));
+
+    if card_style {
+        section
+            .px(16.0)
+            .py(16.0)
+            .radius(theme::RADIUS_LG)
+            .fill(p.card)
+    } else {
+        section
+    }
+}
+
+pub fn center_view(app: &App) -> El {
+    let p = app.palette();
+    let header = row()
+        .w_full()
+        .px(20.0)
+        .py(14.0)
+        .gap(12.0)
+        .items_center()
+        .justify_between()
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border_soft)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text("Tunnels & diagnostics")
+                        .font(theme::TITLE)
+                        .color(p.text),
+                )
+                .child(
+                    text("SSH port forwards (-L / -R / -D), host reachability checks, TCP port scan, and Wake-on-LAN.")
+                        .font(theme::SMALL)
+                        .color(p.muted)
+                        .wrap(),
+                ),
+        )
+        .child(
+            primary_button(&p, "Add forward")
+                .key("tunnels-add-forward")
+                .on_press(|s: &mut App| s.open_tunnel_form(None)),
+        );
+
+    let body = row()
+        .key("tunnels-body")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .items_stretch()
+        .child(
+            col()
+                .key("tunnels-main-col")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .w_full()
+                        .px(20.0)
+                        .py(20.0)
+                        .gap(14.0)
+                        .child(port_forwards_section(app, &p, true))
+                        .child(diagnostics_section(app, &p, true)),
+                ),
+        )
+        .child(el().w(1.0).h_full().fill(p.border_soft))
+        .child(
+            col()
+                .key("tunnels-tools-col")
+                .w(400.0)
+                .min_w(0.0)
+                .h_full()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .w_full()
+                        .px(20.0)
+                        .py(20.0)
+                        .gap(14.0)
+                        .child(port_scan_section(app, &p, true))
+                        .child(wol_section(app, &p, true)),
+                ),
+        );
+
+    col()
+        .key("tunnels-view")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(p.bg)
+        .child(header)
+        .child(body)
+}
+
+pub fn view(app: &App) -> El {
+    let p = app.palette();
+    let list = col()
+        .w_full()
+        .px(16.0)
+        .py(16.0)
+        .gap(16.0)
+        .child(port_forwards_section(app, &p, false))
+        .child(diagnostics_section(app, &p, false))
+        .child(
+            col()
+                .key("drawer-network-discovery")
+                .w_full()
+                .pt(12.0)
+                .gap(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(text("Network discovery").font(theme::BODY_MED).color(p.text))
+                        .child(if app.netscan_hosts.is_empty() {
+                            el().size(0.0, 0.0)
+                        } else {
+                            text(format!("{} found", app.netscan_hosts.len()))
+                                .font(theme::TINY)
+                                .color(p.muted)
+                        }),
+                )
+                .child(
+                    text("Scan LAN IPs with IEEE MAC OUI & default credentials.")
+                        .font(theme::SMALL)
+                        .color(p.muted)
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            secondary_button(&p, "Network scanner")
+                                .key("drawer-open-scanner")
+                                .on_press(|s: &mut App| {
+                                    s.drawer_open = false;
+                                    s.open_scanner_tab();
+                                }),
+                        )
+                        .child(
+                            secondary_button(&p, "Defaults")
+                                .key("drawer-open-creds")
+                                .on_press(|s: &mut App| {
+                                    s.drawer_open = false;
+                                    s.open_credentials_tab();
+                                }),
+                        ),
+                ),
+        )
+        .child(port_scan_section(app, &p, false))
+        .child(wol_section(app, &p, false));
 
     col()
         .key("tunnels-drawer")
